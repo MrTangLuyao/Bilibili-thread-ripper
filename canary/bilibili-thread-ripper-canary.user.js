@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili 线程撕裂者 Canary
 // @namespace    https://github.com/MrTangLuyao/Bilibili-thread-ripper
-// @version      2026.11.30.1
+// @version      2026.11.30.2
 // @description  测试版：跟着开发中的最新代码自动更新，可能不稳定。解决海外B站卡顿的最后一个脚本
 // @icon         https://raw.githubusercontent.com/MrTangLuyao/Bilibili-thread-ripper/main/icons/icon-128.png
 // @author       MrTangLuyao
@@ -132,10 +132,10 @@ const chrome = (() => {
     return loads[area];
   };
   // What the storage now holds after a change, from this tab or from another one.
-  const settle = (area, value) => {
+  const settle = (area, value, mirror = true) => {
     const before = cache[area] || {};
     cache[area] = value;
-    keepCopy(area, value);
+    if (mirror) keepCopy(area, value);
     notify(diff(before, value), area);
   };
 
@@ -157,7 +157,9 @@ const chrome = (() => {
     const next = { ...stored };
     if (op === "set") Object.assign(next, value);
     else for (const key of value) delete next[key];
-    settle(area, next);
+    // Other same-origin frames learn of the write from the localStorage mirror; publish it
+    // only after the manager write completes so they read the new value.
+    settle(area, next, false);
     return backend.change(area, op, value).then((result) => settle(area, result));
   });
   const storageArea = (area) => ({
@@ -177,11 +179,15 @@ const chrome = (() => {
     }
   });
 
-  // Another tab changed something.
+  // Another tab or same-origin frame changed something.
   addEventListener("storage", (event) => {
-    if (backend !== localBackend || !event.key?.startsWith(PREFIX)) return;
+    if (!event.key?.startsWith(PREFIX)) return;
     const area = event.key.slice(PREFIX.length);
-    if (AREAS.includes(area) && cache[area]) settle(area, parse(event.newValue));
+    if (!AREAS.includes(area) || !cache[area]) return;
+    if (backend === localBackend) settle(area, parse(event.newValue));
+    // Managers without GM_addValueChangeListener (e.g. Userscripts): a visible same-origin
+    // player iframe may never receive a focus event after settings change in the parent page.
+    else if (!mark.split(" ").includes("live")) backend.load(area).then((value) => settle(area, value, false), () => {});
   });
   document.addEventListener("btr-userscript-storage-change", (event) => {
     let message = null;
@@ -4069,7 +4075,7 @@ const chrome = (() => {
       playableQualities: () => selection.videos.map((item) => ({ id: Number(item.id) || 0, bandwidth: Number(item.bandwidth) || 0 })).filter((item) => item.id),
       video,
       getDebug: () => ({
-        version: "2026.11.30.1",
+        version: "2026.11.30.2",
         architecture: "bilibili-native-ui-progressive-mse-0.8-core",
         quality: qualityLabel(selectedVideo),
         qualityId: Number(selectedVideo?.id) || 0,
@@ -5984,7 +5990,7 @@ const chrome = (() => {
         <div class="title">
           <div class="name">
             <h1>线程撕裂者</h1>
-            <span class="version">v2026.11.30.1${SCRIPT_CHANNEL === "canary" ? '<b class="canary">Canary</b>' : ""}</span>
+            <span class="version">v2026.11.30.2${SCRIPT_CHANNEL === "canary" ? '<b class="canary">Canary</b>' : ""}</span>
           </div>
           <a id="github-link" class="github-link" href="${PROJECT_URL}" target="_blank" rel="noopener noreferrer" title="在 GitHub 上查看项目" aria-label="在 GitHub 上查看项目">${GITHUB_ICON}</a>
           <button id="theme" class="theme-toggle" type="button" data-value="auto">${THEME_ICONS}</button>
@@ -6010,7 +6016,7 @@ const chrome = (() => {
           <h2 class="block-title">运行状态</h2>
           <button class="run-state" type="button" disabled>
             <span><b id="active-count">0</b> 条线程</span>
-            <b class="run-speed">0 KB/s</b>${CHEVRON_ICON}
+            <b class="run-speed">0 KB/s</b><span class="live-progress" hidden></span>${CHEVRON_ICON}
           </button>
         </div>
       </div>
@@ -6245,13 +6251,15 @@ const chrome = (() => {
     .debug-copy-text[hidden] { display: none; }
     /* 运行状态. Where BTR 统计信息 can be opened (a page with a player), the card is the way
        to it and says so with an arrow. */
-    .run-state { display: flex; align-items: baseline; gap: 10px; width: 100%; padding: 12px 16px; border: 0; border-radius: 12px; background: var(--surface); color: var(--label); font: inherit; font-size: 13px; text-align: left; cursor: pointer; transition: background 160ms ease; }
+    .run-state { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; width: 100%; padding: 12px 16px; border: 0; border-radius: 12px; background: var(--surface); color: var(--label); font: inherit; font-size: 13px; text-align: left; cursor: pointer; transition: background 160ms ease; }
     .run-state:hover { background: var(--hover); }
     .run-state:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
     .run-state:disabled { background: var(--surface); cursor: default; }
     .run-state:disabled svg { display: none; }
     .run-state svg { flex: none; align-self: center; width: 16px; height: 16px; color: var(--muted); transform: rotate(-90deg); }
     .run-speed { margin-left: auto; }
+    .live-progress { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+    .live-progress[hidden] { display: none; }
     .run-state b { color: var(--text); font-size: 15px; font-weight: 700; font-variant-numeric: tabular-nums; }
     /* 恢复默认设置 and 关闭 stay at the bottom of every page of the panel, solid for the content
        scrolling under them. */
@@ -6340,6 +6348,21 @@ const chrome = (() => {
   let latestSettings = null;
   let latestStats = null;
 
+  // The live room's controls and its /blanc/ player can be in different same-origin frames.
+  // Discover the current documents on each read so a replaced player leaves no stale stats.
+  function liveModules() {
+    const modules = [];
+    const visit = (view) => {
+      try {
+        const api = view.__biliThreadRipperLiveDebug;
+        if (api && typeof api.getStats === "function") modules.push({ view, api });
+        for (let i = 0; i < view.frames.length; i += 1) visit(view.frames[i]);
+      } catch (_error) { /* A cross-origin frame owns its own page. */ }
+    };
+    visit(root);
+    return modules;
+  }
+
   // Everything needed to look into a report, as English text to paste into an issue. This only
   // gathers the facts; diagnostic-report.js lays them out (and translates what is left in
   // Chinese, such as BTR's own error messages). The facts carry no cookie values, no account
@@ -6364,7 +6387,7 @@ const chrome = (() => {
       timeOrigin: performance.timeOrigin,
       now: performance.now(),
       btr: read("btr", () => ({
-        version: "2026.11.30.1",
+        version: "2026.11.30.2",
         channel: SCRIPT_CHANNEL,
         otherBuild: ["stable", "canary"].includes(otherScript()) ? otherScript() : "",
         scriptManager: document.documentElement?.getAttribute("data-btr-userscript-manager") || "",
@@ -6407,15 +6430,8 @@ const chrome = (() => {
         // The live player often sits in a live.bilibili.com iframe, where its module runs with
         // its own clock. Another site's frame cannot be read, and is no module of ours.
         const modules = [];
-        const views = [root];
-        for (const frame of document.querySelectorAll("iframe")) {
-          try { if (frame.contentWindow) views.push(frame.contentWindow); } catch (_error) {}
-        }
         let frames = 0;
-        for (const view of views) {
-          let api = null;
-          try { api = view.__biliThreadRipperLiveDebug; } catch (_error) {}
-          if (!api || typeof api.getStats !== "function") continue;
+        for (const { view, api } of liveModules()) {
           const frame = view === root ? "top" : `iframe ${++frames}`;
           read(`live ${frame}`, () => modules.push({
             frame,
@@ -6588,6 +6604,7 @@ const chrome = (() => {
     const hostError = $("host-error");
     const activeCount = $("active-count");
     const totalSpeed = panel.querySelector(".run-speed");
+    const liveProgress = panel.querySelector(".live-progress");
     let customHosts = [];
 
     const save = (update) => post("settings-update", update);
@@ -6805,8 +6822,20 @@ const chrome = (() => {
     };
     const refresh = () => {
       const from = { ...shown };
-      shown.threads = Math.max(0, Math.trunc(Number(latestStats?.activeThreads) || 0));
-      shown.speed = Math.max(0, Number(latestStats?.totalSpeedBps) || 0);
+      if (root.__biliThreadRipperLiveDebug) {
+        const samples = liveModules().map(({ api }) => api.getStats());
+        shown.threads = samples.reduce((total, sample) => total + Math.max(0, Math.trunc(Number(sample?.activeThreads) || 0)), 0);
+        shown.speed = samples.reduce((total, sample) => total + Math.max(0, Number(sample?.totalSpeedBps) || 0), 0);
+        const served = samples.reduce((total, sample) => total + Math.max(0, Math.trunc(Number(sample?.acceleratedRequests) || 0)), 0);
+        liveProgress.hidden = !latestSettings?.liveEnabled;
+        const nativePlayback = samples.some((sample) => sample?.playerState === "native-hls")
+          && !samples.some((sample) => sample?.playerState === "ready");
+        liveProgress.textContent = nativePlayback ? "浏览器原生 HLS 播放" : `已加速 ${served} 个分片`;
+      } else {
+        shown.threads = Math.max(0, Math.trunc(Number(latestStats?.activeThreads) || 0));
+        shown.speed = Math.max(0, Number(latestStats?.totalSpeedBps) || 0);
+        post("get-stats");
+      }
       root.cancelAnimationFrame(rollFrame);
       if (still() || (from.threads === shown.threads && from.speed === shown.speed)) showRunState(shown.threads, shown.speed);
       else {
@@ -6820,7 +6849,6 @@ const chrome = (() => {
         };
         rollFrame = root.requestAnimationFrame(roll);
       }
-      post("get-stats");
     };
     const timer = setInterval(refresh, 400);
     const onKey = (event) => { if (event.key === "Escape") close(); };
@@ -7530,7 +7558,7 @@ const chrome = (() => {
 
   const FULL_ARCHITECTURE = "bilibili-native-ui-progressive-mse-0.8-core";
   const stats = {
-    version: "2026.11.30.1",
+    version: "2026.11.30.2",
     architecture: FULL_ARCHITECTURE,
     mode: settings.mode,
     playerState: "waiting",
@@ -9574,7 +9602,7 @@ const chrome = (() => {
           bans: bans.map((ban) => ({ ...ban }))
         }, null, 1);
       },
-      version: "2026.11.30.1"
+      version: "2026.11.30.2"
     })
   });
   publish();
@@ -9637,7 +9665,7 @@ const chrome = (() => {
   }
 
   function segmentNumber(name) {
-    const match = /(\d+)\.m4s$/i.exec(String(name || ""));
+    const match = /(\d+)\.m4s$/i.exec(String(name || "").split(/[?#]/, 1)[0]);
     return match ? Number(match[1]) : 0;
   }
 
@@ -9835,10 +9863,9 @@ const chrome = (() => {
 
   // ---- stats for the settings panel ----
   const stats = {
-    version: "2026.11.30.1",
+    version: "2026.11.30.2",
     architecture: "live-segment-ripper",
     mode: "live",
-    playerState: "waiting",
     quality: "直播",
     bufferedAhead: 0,
     acceleratedRequests: 0,
@@ -9863,22 +9890,41 @@ const chrome = (() => {
     events.push({ at: Math.round(performance.now()), level, what, detail: String(detail).slice(0, 200) });
     if (events.length > 60) events.shift();
   }
-  const activeTransfers = new Map();
-  let transferSequence = 1;
+  let activeTransfers = 0;
+  // Bytes received in the last second, including transfers shorter than one panel poll.
+  const byteBuckets = new Map();
+  function recordBytes(count) {
+    const tick = Math.floor(performance.now() / 100);
+    byteBuckets.set(tick, (byteBuckets.get(tick) || 0) + count);
+    schedulePublish();
+  }
   let publishTimer = null;
-  function publish() {
-    clearTimeout(publishTimer);
-    publishTimer = null;
-    const now = Date.now();
-    stats.activeThreads = activeTransfers.size;
-    stats.totalSpeedBps = Math.round([...activeTransfers.values()].reduce((sum, item) => now - item.at < 2000 ? sum + item.bps : sum, 0));
+  function getStats() {
+    const tick = Math.floor(performance.now() / 100);
+    let bytes = 0;
+    for (const [at, count] of byteBuckets) {
+      if (tick - at >= 10) byteBuckets.delete(at);
+      else bytes += count;
+    }
+    stats.activeThreads = activeTransfers;
+    stats.totalSpeedBps = bytes;
     if (context) {
       stats.cdnHosts = context.pool.status();
       stats.discoveredCdns = stats.cdnHosts.length;
       stats.healthyCdns = stats.cdnHosts.filter((item) => item.state === "healthy").length;
       stats.blockedCdns = stats.cdnHosts.filter((item) => ["blocked", "banned"].includes(item.state)).length;
     }
-    root.postMessage({ channel: CHANNEL, type: "stats", payload: { ...stats } }, "*");
+    let playerState = "waiting";
+    if (settingsLoaded && !liveOn()) playerState = "disabled";
+    else if (liveOn() && typeof root.document?.querySelectorAll === "function"
+      && Array.from(root.document.querySelectorAll("video")).some((video) => core.isLivePlaylistUrl(video.currentSrc))) playerState = "native-hls";
+    else if (context) playerState = "ready";
+    return { ...stats, playerState };
+  }
+  function publish() {
+    clearTimeout(publishTimer);
+    publishTimer = null;
+    root.postMessage({ channel: CHANNEL, type: "stats", payload: getStats() }, "*");
   }
   function schedulePublish() {
     if (!publishTimer) publishTimer = setTimeout(publish, 250);
@@ -9919,7 +9965,6 @@ const chrome = (() => {
     const extra = settings.mode === "custom" ? settings.customHosts : core.KNOWN_FMP4_HOSTS;
     for (const host of extra) if (host !== origin) pool.add(host, false);
     context = { key, pool, cache: new Map(), lastNum: 0, mapUrl: "", probing: false, speculativeMisses: 0, prefetchQueue: [], inflightPrefetch: 0, urgentInflight: 0, abort: new AbortController() };
-    stats.playerState = "ready";
     remember("info", "took over", origin ? `stream from ${origin}` : "");
     schedulePublish();
     return context;
@@ -9970,8 +10015,7 @@ const chrome = (() => {
 
   async function attemptSegment(ctx, url, host, signal) {
     const startedAt = performance.now();
-    const transferId = transferSequence++;
-    activeTransfers.set(transferId, { at: Date.now(), bps: 0 });
+    activeTransfers += 1;
     schedulePublish();
     let received = 0;
     try {
@@ -10002,11 +10046,7 @@ const chrome = (() => {
           }
           chunks.push(value);
           received += value.byteLength;
-          const item = activeTransfers.get(transferId);
-          if (item) {
-            item.bps = received * 1000 / Math.max(1, performance.now() - startedAt);
-            item.at = Date.now();
-          }
+          recordBytes(value.byteLength);
         }
         clearTimeout(firstByteTimer);
       } else {
@@ -10014,6 +10054,7 @@ const chrome = (() => {
         firstByteMs = performance.now() - startedAt;
         chunks.push(body);
         received = body.byteLength;
+        recordBytes(received);
       }
       if (signal?.aborted) throw new DOMException("已取消", "AbortError");
       if (received <= 0) throw new Error("直播分片为空");
@@ -10030,7 +10071,7 @@ const chrome = (() => {
       if (error?.name !== "AbortError" && Number(error?.status) !== 404) ctx.pool.failure(host, received);
       throw error;
     } finally {
-      activeTransfers.delete(transferId);
+      activeTransfers -= 1;
       schedulePublish();
     }
   }
@@ -10136,7 +10177,7 @@ const chrome = (() => {
     // queue hours of segments.
     if (core.isVodPlaylist(text)) return;
     const parsed = core.parseM3u8(text, playlistUrl);
-    if (!parsed.segments.length || !parsed.segments.every((segment) => /\.m4s$/i.test(segment.name))) return;
+    if (!parsed.segments.length || !parsed.segments.every((segment) => /\.m4s$/i.test(new URL(segment.url).pathname))) return;
     const ctx = contextFor(playlistUrl);
     ctx.lastNum = Math.max(ctx.lastNum, parsed.lastNum);
     if (parsed.mapUrl) {
@@ -10156,8 +10197,9 @@ const chrome = (() => {
         pending += 1;
       }
     }
-    if (!pending && parsed.lastNum > 0 && ctx.speculativeMisses < 6) {
-      const last = parsed.segments.at(-1);
+    const last = parsed.segments.at(-1);
+    // A signed segment can have a different query for every sequence number.
+    if (!pending && parsed.lastNum > 0 && ctx.speculativeMisses < 6 && !new URL(last.url).search) {
       const nextUrl = last.url.replace(`${last.num}.m4s`, `${last.num + 1}.m4s`);
       if (!ctx.cache.has(nextUrl)) {
         enqueuePrefetch(ctx, nextUrl, {
@@ -10235,9 +10277,10 @@ const chrome = (() => {
   }
 
   root.fetch = function (input, init) {
+    if (!liveOn()) return nativeFetch(input, init);
     let url = "";
-    try { url = input instanceof Request ? input.url : String(input); } catch (_error) {}
-    if (!liveOn() || !url) return nativeFetch(input, init);
+    try { url = new URL(input instanceof Request ? input.url : input, root.document?.baseURI || root.location?.href).href; }
+    catch (_error) { return nativeFetch(input, init); }
     const method = String(init?.method || (input instanceof Request ? input.method : "GET")).toUpperCase();
     if (method !== "GET") return nativeFetch(input, init);
     const rewritten = rewriteUrl(url);
@@ -10296,7 +10339,6 @@ const chrome = (() => {
       }
       if (!liveOn()) {
         dropContext();
-        stats.playerState = "disabled";
       } else if (previous.mode !== settings.mode || previous.customHosts.join() !== settings.customHosts.join()) {
         // A new CDN choice means a new node pool; the next playlist builds it.
         dropContext();
@@ -10315,9 +10357,9 @@ const chrome = (() => {
         cached: context.cache.size,
         hosts: context.pool.status()
       },
-      getStats: () => ({ ...stats }),
+      getStats,
       getEvents: () => events.map((event) => ({ ...event })),
-      version: "2026.11.30.1"
+      version: "2026.11.30.2"
     })
   });
   publish();
@@ -10375,7 +10417,7 @@ const chrome = (() => {
 
   // ---- stats for the settings panel, in the live module's shape ----
   const stats = {
-    version: "2026.11.30.1",
+    version: "2026.11.30.2",
     architecture: "replay-segment-ripper",
     mode: "live",
     playerState: "waiting",
@@ -10442,9 +10484,7 @@ const chrome = (() => {
     return total;
   }
 
-  function publish() {
-    clearTimeout(publishTimer);
-    publishTimer = null;
+  function getStats() {
     const now = Date.now();
     stats.activeThreads = activeTransfers.size;
     stats.parallelSubrequests = activeTransfers.size;
@@ -10464,7 +10504,12 @@ const chrome = (() => {
       }
     }
     stats.bufferedAhead = Math.round(ahead);
-    root.postMessage({ channel: CHANNEL, type: "stats", payload: { ...stats } }, "*");
+    return { ...stats };
+  }
+  function publish() {
+    clearTimeout(publishTimer);
+    publishTimer = null;
+    root.postMessage({ channel: CHANNEL, type: "stats", payload: getStats() }, "*");
   }
   function schedulePublish() {
     if (!publishTimer) publishTimer = setTimeout(publish, 250);
@@ -10991,9 +11036,9 @@ const chrome = (() => {
         cached: cache.size,
         hosts: [...pools.values()].flatMap((entry) => entry.pool.status())
       }),
-      getStats: () => ({ ...stats }),
+      getStats,
       getEvents: () => events.map((event) => ({ ...event })),
-      version: "2026.11.30.1"
+      version: "2026.11.30.2"
     })
   });
   publish();
@@ -11142,16 +11187,12 @@ const chrome = (() => {
 
 /* user_scripts/adapter/loader.js */
 // Runs wherever the userscript manager puts the script. The accelerator itself has to run in
-// the bilibili page, so pageCode is started there. The manager's menu only sends a page
-// event that opens the settings panel.
-//
-// pageCode is called directly only when this script already runs as a page script (window
-// is the page's own). Otherwise it is injected as a script element: with any @grant,
-// Tampermonkey and Violentmonkey both wrap window in a sandbox that keeps globals to the
-// script, and in Violentmonkey's "content" mode (the one the header asks for) even
-// unsafeWindow is the content script's global rather than the page's.
+// the bilibili page, so pageCode is injected as a script element into the page's own world.
+// With any @grant, Tampermonkey and Violentmonkey wrap window in a sandbox; in content-script
+// modes (Violentmonkey's "content" mode, and Userscripts on macOS/iPadOS Safari) window is the
+// isolated content world and unsafeWindow may be absent or equal to that isolated window, so
+// injecting into the page is the only reliable way to reach Bilibili's player and fetch.
 const LOADED = "data-btr-userscript";
-const pageWindow = typeof unsafeWindow !== "undefined" && unsafeWindow ? unsafeWindow : window;
 // Which of the two scripts this is: the released one, or the Canary built from main.
 const CHANNEL = "canary" === "canary" ? "canary" : "stable";
 // Left on the page by the one of the two that found the other already running.
@@ -11225,6 +11266,9 @@ function inject() {
   script.textContent = source;
   document.documentElement.append(script);
   script.remove();
+  // Only fall back to running in-place if the manager explicitly put us in the page world
+  // and inline script injection was blocked (e.g. strict CSP without GM_addElement).
+  if (!injected() && typeof GM_info === "object" && GM_info?.injectInto === "page") pageCode();
   if (!injected()) console.error("BTR: 无法在页面里启动线程撕裂者");
 }
 
@@ -11242,8 +11286,7 @@ function start() {
   if (manager) document.documentElement.setAttribute(STORAGE_MARK, managerReportsChanges ? "manager live" : "manager");
   const described = describeManager();
   if (described) document.documentElement.setAttribute(MANAGER_MARK, described);
-  if (pageWindow === window) pageCode();
-  else inject();
+  inject();
 }
 
 if (document.documentElement) start();
