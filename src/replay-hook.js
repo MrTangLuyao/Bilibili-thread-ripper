@@ -116,9 +116,7 @@
     return total;
   }
 
-  function publish() {
-    clearTimeout(publishTimer);
-    publishTimer = null;
+  function getStats() {
     const now = Date.now();
     stats.activeThreads = activeTransfers.size;
     stats.parallelSubrequests = activeTransfers.size;
@@ -138,7 +136,12 @@
       }
     }
     stats.bufferedAhead = Math.round(ahead);
-    root.postMessage({ channel: CHANNEL, type: "stats", payload: { ...stats } }, "*");
+    return { ...stats };
+  }
+  function publish() {
+    clearTimeout(publishTimer);
+    publishTimer = null;
+    root.postMessage({ channel: CHANNEL, type: "stats", payload: getStats() }, "*");
   }
   function schedulePublish() {
     if (!publishTimer) publishTimer = setTimeout(publish, 250);
@@ -665,7 +668,7 @@
         cached: cache.size,
         hosts: [...pools.values()].flatMap((entry) => entry.pool.status())
       }),
-      getStats: () => ({ ...stats }),
+      getStats,
       getEvents: () => events.map((event) => ({ ...event })),
       version: "__BTR_VERSION__"
     })

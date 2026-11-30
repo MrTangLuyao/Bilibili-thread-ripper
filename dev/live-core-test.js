@@ -100,4 +100,5 @@ test("replay playlists: VOD detection, segment times, the window ahead",()=>{
   assert.deepEqual(Array.from(live.segmentsAhead(parsed.segments,0,100,2),s=>s.index),[1,2],"capped by count");
   assert.equal(live.segmentsAhead(parsed.segments,3,100,10).length,0,"nothing after the last");
   assert.equal(live.segmentsAhead(parsed.segments,9,100,10).length,0,"an unknown index");
+  assert.equal(live.segmentNumber("42.m4s?key=abc&sign=1"),42,"segmentNumber ignores query strings");
 });

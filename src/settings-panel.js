@@ -144,7 +144,7 @@
           <h2 class="block-title">运行状态</h2>
           <button class="run-state" type="button" disabled>
             <span><b id="active-count">0</b> 条线程</span>
-            <b class="run-speed">0 KB/s</b>${CHEVRON_ICON}
+            <b class="run-speed">0 KB/s</b><span class="live-progress" hidden></span>${CHEVRON_ICON}
           </button>
         </div>
       </div>
@@ -379,13 +379,15 @@
     .debug-copy-text[hidden] { display: none; }
     /* 运行状态. Where BTR 统计信息 can be opened (a page with a player), the card is the way
        to it and says so with an arrow. */
-    .run-state { display: flex; align-items: baseline; gap: 10px; width: 100%; padding: 12px 16px; border: 0; border-radius: 12px; background: var(--surface); color: var(--label); font: inherit; font-size: 13px; text-align: left; cursor: pointer; transition: background 160ms ease; }
+    .run-state { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; width: 100%; padding: 12px 16px; border: 0; border-radius: 12px; background: var(--surface); color: var(--label); font: inherit; font-size: 13px; text-align: left; cursor: pointer; transition: background 160ms ease; }
     .run-state:hover { background: var(--hover); }
     .run-state:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
     .run-state:disabled { background: var(--surface); cursor: default; }
     .run-state:disabled svg { display: none; }
     .run-state svg { flex: none; align-self: center; width: 16px; height: 16px; color: var(--muted); transform: rotate(-90deg); }
     .run-speed { margin-left: auto; }
+    .live-progress { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+    .live-progress[hidden] { display: none; }
     .run-state b { color: var(--text); font-size: 15px; font-weight: 700; font-variant-numeric: tabular-nums; }
     /* 恢复默认设置 and 关闭 stay at the bottom of every page of the panel, solid for the content
        scrolling under them. */
@@ -474,6 +476,21 @@
   let latestSettings = null;
   let latestStats = null;
 
+  // The live room's controls and its /blanc/ player can be in different same-origin frames.
+  // Discover the current documents on each read so a replaced player leaves no stale stats.
+  function liveModules() {
+    const modules = [];
+    const visit = (view) => {
+      try {
+        const api = view.__biliThreadRipperLiveDebug;
+        if (api && typeof api.getStats === "function") modules.push({ view, api });
+        for (let i = 0; i < view.frames.length; i += 1) visit(view.frames[i]);
+      } catch (_error) { /* A cross-origin frame owns its own page. */ }
+    };
+    visit(root);
+    return modules;
+  }
+
   // Everything needed to look into a report, as English text to paste into an issue. This only
   // gathers the facts; diagnostic-report.js lays them out (and translates what is left in
   // Chinese, such as BTR's own error messages). The facts carry no cookie values, no account
@@ -541,15 +558,8 @@
         // The live player often sits in a live.bilibili.com iframe, where its module runs with
         // its own clock. Another site's frame cannot be read, and is no module of ours.
         const modules = [];
-        const views = [root];
-        for (const frame of document.querySelectorAll("iframe")) {
-          try { if (frame.contentWindow) views.push(frame.contentWindow); } catch (_error) {}
-        }
         let frames = 0;
-        for (const view of views) {
-          let api = null;
-          try { api = view.__biliThreadRipperLiveDebug; } catch (_error) {}
-          if (!api || typeof api.getStats !== "function") continue;
+        for (const { view, api } of liveModules()) {
           const frame = view === root ? "top" : `iframe ${++frames}`;
           read(`live ${frame}`, () => modules.push({
             frame,
@@ -722,6 +732,7 @@
     const hostError = $("host-error");
     const activeCount = $("active-count");
     const totalSpeed = panel.querySelector(".run-speed");
+    const liveProgress = panel.querySelector(".live-progress");
     let customHosts = [];
 
     const save = (update) => post("settings-update", update);
@@ -939,8 +950,20 @@
     };
     const refresh = () => {
       const from = { ...shown };
-      shown.threads = Math.max(0, Math.trunc(Number(latestStats?.activeThreads) || 0));
-      shown.speed = Math.max(0, Number(latestStats?.totalSpeedBps) || 0);
+      if (root.__biliThreadRipperLiveDebug) {
+        const samples = liveModules().map(({ api }) => api.getStats());
+        shown.threads = samples.reduce((total, sample) => total + Math.max(0, Math.trunc(Number(sample?.activeThreads) || 0)), 0);
+        shown.speed = samples.reduce((total, sample) => total + Math.max(0, Number(sample?.totalSpeedBps) || 0), 0);
+        const served = samples.reduce((total, sample) => total + Math.max(0, Math.trunc(Number(sample?.acceleratedRequests) || 0)), 0);
+        liveProgress.hidden = !latestSettings?.liveEnabled;
+        const nativePlayback = samples.some((sample) => sample?.playerState === "native-hls")
+          && !samples.some((sample) => sample?.playerState === "ready");
+        liveProgress.textContent = nativePlayback ? "浏览器原生 HLS 播放" : `已加速 ${served} 个分片`;
+      } else {
+        shown.threads = Math.max(0, Math.trunc(Number(latestStats?.activeThreads) || 0));
+        shown.speed = Math.max(0, Number(latestStats?.totalSpeedBps) || 0);
+        post("get-stats");
+      }
       root.cancelAnimationFrame(rollFrame);
       if (still() || (from.threads === shown.threads && from.speed === shown.speed)) showRunState(shown.threads, shown.speed);
       else {
@@ -954,7 +977,6 @@
         };
         rollFrame = root.requestAnimationFrame(roll);
       }
-      post("get-stats");
     };
     const timer = setInterval(refresh, 400);
     const onKey = (event) => { if (event.key === "Escape") close(); };

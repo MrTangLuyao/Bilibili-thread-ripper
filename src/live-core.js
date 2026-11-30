@@ -54,7 +54,7 @@
   }
 
   function segmentNumber(name) {
-    const match = /(\d+)\.m4s$/i.exec(String(name || ""));
+    const match = /(\d+)\.m4s$/i.exec(String(name || "").split(/[?#]/, 1)[0]);
     return match ? Number(match[1]) : 0;
   }
 

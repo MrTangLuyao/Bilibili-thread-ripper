@@ -97,10 +97,10 @@ const chrome = (() => {
     return loads[area];
   };
   // What the storage now holds after a change, from this tab or from another one.
-  const settle = (area, value) => {
+  const settle = (area, value, mirror = true) => {
     const before = cache[area] || {};
     cache[area] = value;
-    keepCopy(area, value);
+    if (mirror) keepCopy(area, value);
     notify(diff(before, value), area);
   };
 
@@ -122,7 +122,9 @@ const chrome = (() => {
     const next = { ...stored };
     if (op === "set") Object.assign(next, value);
     else for (const key of value) delete next[key];
-    settle(area, next);
+    // Other same-origin frames learn of the write from the localStorage mirror; publish it
+    // only after the manager write completes so they read the new value.
+    settle(area, next, false);
     return backend.change(area, op, value).then((result) => settle(area, result));
   });
   const storageArea = (area) => ({
@@ -142,11 +144,15 @@ const chrome = (() => {
     }
   });
 
-  // Another tab changed something.
+  // Another tab or same-origin frame changed something.
   addEventListener("storage", (event) => {
-    if (backend !== localBackend || !event.key?.startsWith(PREFIX)) return;
+    if (!event.key?.startsWith(PREFIX)) return;
     const area = event.key.slice(PREFIX.length);
-    if (AREAS.includes(area) && cache[area]) settle(area, parse(event.newValue));
+    if (!AREAS.includes(area) || !cache[area]) return;
+    if (backend === localBackend) settle(area, parse(event.newValue));
+    // Managers without GM_addValueChangeListener (e.g. Userscripts): a visible same-origin
+    // player iframe may never receive a focus event after settings change in the parent page.
+    else if (!mark.split(" ").includes("live")) backend.load(area).then((value) => settle(area, value, false), () => {});
   });
   document.addEventListener("btr-userscript-storage-change", (event) => {
     let message = null;

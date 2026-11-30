@@ -52,7 +52,6 @@
     version: "__BTR_VERSION__",
     architecture: "live-segment-ripper",
     mode: "live",
-    playerState: "waiting",
     quality: "直播",
     bufferedAhead: 0,
     acceleratedRequests: 0,
@@ -77,22 +76,41 @@
     events.push({ at: Math.round(performance.now()), level, what, detail: String(detail).slice(0, 200) });
     if (events.length > 60) events.shift();
   }
-  const activeTransfers = new Map();
-  let transferSequence = 1;
+  let activeTransfers = 0;
+  // Bytes received in the last second, including transfers shorter than one panel poll.
+  const byteBuckets = new Map();
+  function recordBytes(count) {
+    const tick = Math.floor(performance.now() / 100);
+    byteBuckets.set(tick, (byteBuckets.get(tick) || 0) + count);
+    schedulePublish();
+  }
   let publishTimer = null;
-  function publish() {
-    clearTimeout(publishTimer);
-    publishTimer = null;
-    const now = Date.now();
-    stats.activeThreads = activeTransfers.size;
-    stats.totalSpeedBps = Math.round([...activeTransfers.values()].reduce((sum, item) => now - item.at < 2000 ? sum + item.bps : sum, 0));
+  function getStats() {
+    const tick = Math.floor(performance.now() / 100);
+    let bytes = 0;
+    for (const [at, count] of byteBuckets) {
+      if (tick - at >= 10) byteBuckets.delete(at);
+      else bytes += count;
+    }
+    stats.activeThreads = activeTransfers;
+    stats.totalSpeedBps = bytes;
     if (context) {
       stats.cdnHosts = context.pool.status();
       stats.discoveredCdns = stats.cdnHosts.length;
       stats.healthyCdns = stats.cdnHosts.filter((item) => item.state === "healthy").length;
       stats.blockedCdns = stats.cdnHosts.filter((item) => ["blocked", "banned"].includes(item.state)).length;
     }
-    root.postMessage({ channel: CHANNEL, type: "stats", payload: { ...stats } }, "*");
+    let playerState = "waiting";
+    if (settingsLoaded && !liveOn()) playerState = "disabled";
+    else if (liveOn() && typeof root.document?.querySelectorAll === "function"
+      && Array.from(root.document.querySelectorAll("video")).some((video) => core.isLivePlaylistUrl(video.currentSrc))) playerState = "native-hls";
+    else if (context) playerState = "ready";
+    return { ...stats, playerState };
+  }
+  function publish() {
+    clearTimeout(publishTimer);
+    publishTimer = null;
+    root.postMessage({ channel: CHANNEL, type: "stats", payload: getStats() }, "*");
   }
   function schedulePublish() {
     if (!publishTimer) publishTimer = setTimeout(publish, 250);
@@ -133,7 +151,6 @@
     const extra = settings.mode === "custom" ? settings.customHosts : core.KNOWN_FMP4_HOSTS;
     for (const host of extra) if (host !== origin) pool.add(host, false);
     context = { key, pool, cache: new Map(), lastNum: 0, mapUrl: "", probing: false, speculativeMisses: 0, prefetchQueue: [], inflightPrefetch: 0, urgentInflight: 0, abort: new AbortController() };
-    stats.playerState = "ready";
     remember("info", "took over", origin ? `stream from ${origin}` : "");
     schedulePublish();
     return context;
@@ -184,8 +201,7 @@
 
   async function attemptSegment(ctx, url, host, signal) {
     const startedAt = performance.now();
-    const transferId = transferSequence++;
-    activeTransfers.set(transferId, { at: Date.now(), bps: 0 });
+    activeTransfers += 1;
     schedulePublish();
     let received = 0;
     try {
@@ -216,11 +232,7 @@
           }
           chunks.push(value);
           received += value.byteLength;
-          const item = activeTransfers.get(transferId);
-          if (item) {
-            item.bps = received * 1000 / Math.max(1, performance.now() - startedAt);
-            item.at = Date.now();
-          }
+          recordBytes(value.byteLength);
         }
         clearTimeout(firstByteTimer);
       } else {
@@ -228,6 +240,7 @@
         firstByteMs = performance.now() - startedAt;
         chunks.push(body);
         received = body.byteLength;
+        recordBytes(received);
       }
       if (signal?.aborted) throw new DOMException("已取消", "AbortError");
       if (received <= 0) throw new Error("直播分片为空");
@@ -244,7 +257,7 @@
       if (error?.name !== "AbortError" && Number(error?.status) !== 404) ctx.pool.failure(host, received);
       throw error;
     } finally {
-      activeTransfers.delete(transferId);
+      activeTransfers -= 1;
       schedulePublish();
     }
   }
@@ -350,7 +363,7 @@
     // queue hours of segments.
     if (core.isVodPlaylist(text)) return;
     const parsed = core.parseM3u8(text, playlistUrl);
-    if (!parsed.segments.length || !parsed.segments.every((segment) => /\.m4s$/i.test(segment.name))) return;
+    if (!parsed.segments.length || !parsed.segments.every((segment) => /\.m4s$/i.test(new URL(segment.url).pathname))) return;
     const ctx = contextFor(playlistUrl);
     ctx.lastNum = Math.max(ctx.lastNum, parsed.lastNum);
     if (parsed.mapUrl) {
@@ -370,8 +383,9 @@
         pending += 1;
       }
     }
-    if (!pending && parsed.lastNum > 0 && ctx.speculativeMisses < 6) {
-      const last = parsed.segments.at(-1);
+    const last = parsed.segments.at(-1);
+    // A signed segment can have a different query for every sequence number.
+    if (!pending && parsed.lastNum > 0 && ctx.speculativeMisses < 6 && !new URL(last.url).search) {
       const nextUrl = last.url.replace(`${last.num}.m4s`, `${last.num + 1}.m4s`);
       if (!ctx.cache.has(nextUrl)) {
         enqueuePrefetch(ctx, nextUrl, {
@@ -449,9 +463,10 @@
   }
 
   root.fetch = function (input, init) {
+    if (!liveOn()) return nativeFetch(input, init);
     let url = "";
-    try { url = input instanceof Request ? input.url : String(input); } catch (_error) {}
-    if (!liveOn() || !url) return nativeFetch(input, init);
+    try { url = new URL(input instanceof Request ? input.url : input, root.document?.baseURI || root.location?.href).href; }
+    catch (_error) { return nativeFetch(input, init); }
     const method = String(init?.method || (input instanceof Request ? input.method : "GET")).toUpperCase();
     if (method !== "GET") return nativeFetch(input, init);
     const rewritten = rewriteUrl(url);
@@ -510,7 +525,6 @@
       }
       if (!liveOn()) {
         dropContext();
-        stats.playerState = "disabled";
       } else if (previous.mode !== settings.mode || previous.customHosts.join() !== settings.customHosts.join()) {
         // A new CDN choice means a new node pool; the next playlist builds it.
         dropContext();
@@ -529,7 +543,7 @@
         cached: context.cache.size,
         hosts: context.pool.status()
       },
-      getStats: () => ({ ...stats }),
+      getStats,
       getEvents: () => events.map((event) => ({ ...event })),
       version: "__BTR_VERSION__"
     })

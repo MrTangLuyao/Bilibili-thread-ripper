@@ -1,14 +1,10 @@
 // Runs wherever the userscript manager puts the script. The accelerator itself has to run in
-// the bilibili page, so pageCode is started there. The manager's menu only sends a page
-// event that opens the settings panel.
-//
-// pageCode is called directly only when this script already runs as a page script (window
-// is the page's own). Otherwise it is injected as a script element: with any @grant,
-// Tampermonkey and Violentmonkey both wrap window in a sandbox that keeps globals to the
-// script, and in Violentmonkey's "content" mode (the one the header asks for) even
-// unsafeWindow is the content script's global rather than the page's.
+// the bilibili page, so pageCode is injected as a script element into the page's own world.
+// With any @grant, Tampermonkey and Violentmonkey wrap window in a sandbox; in content-script
+// modes (Violentmonkey's "content" mode, and Userscripts on macOS/iPadOS Safari) window is the
+// isolated content world and unsafeWindow may be absent or equal to that isolated window, so
+// injecting into the page is the only reliable way to reach Bilibili's player and fetch.
 const LOADED = "data-btr-userscript";
-const pageWindow = typeof unsafeWindow !== "undefined" && unsafeWindow ? unsafeWindow : window;
 // Which of the two scripts this is: the released one, or the Canary built from main.
 const CHANNEL = "__BTR_CHANNEL__" === "canary" ? "canary" : "stable";
 // Left on the page by the one of the two that found the other already running.
@@ -82,6 +78,9 @@ function inject() {
   script.textContent = source;
   document.documentElement.append(script);
   script.remove();
+  // Only fall back to running in-place if the manager explicitly put us in the page world
+  // and inline script injection was blocked (e.g. strict CSP without GM_addElement).
+  if (!injected() && typeof GM_info === "object" && GM_info?.injectInto === "page") pageCode();
   if (!injected()) console.error("BTR: 无法在页面里启动线程撕裂者");
 }
 
@@ -99,8 +98,7 @@ function start() {
   if (manager) document.documentElement.setAttribute(STORAGE_MARK, managerReportsChanges ? "manager live" : "manager");
   const described = describeManager();
   if (described) document.documentElement.setAttribute(MANAGER_MARK, described);
-  if (pageWindow === window) pageCode();
-  else inject();
+  inject();
 }
 
 if (document.documentElement) start();
