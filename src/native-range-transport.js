@@ -36,16 +36,19 @@
   // Bilibili switches them back on; Bilibili's own choice comes back when BTR lets go.
   function holdPeerLoading(wrapper, dash, held) {
     if (typeof dash.setUseNC !== "function" && typeof dash.setUseP2P !== "function") return held;
-    if (held?.dash !== dash) {
+    let next = held;
+    if (next?.dash !== dash) {
       // The core has setters only; Bilibili's choice for this viewer is in its strategy.
       const strategy = wrapper?.components?.ncDisableStrategy;
-      held = { dash, nc: strategy?.isUseNC, p2p: strategy?.isUseP2P };
+      next = { dash, nc: strategy?.isUseNC, p2p: strategy?.isUseP2P };
     }
     // Each setter is a plain assignment in Bilibili's core (its settings model), so it is
-    // simply made again at every look: Bilibili's configuration may run again.
-    dash.setUseNC?.(false);
-    dash.setUseP2P?.(false);
-    return held;
+    // simply made again at every look: Bilibili's configuration may run again. Guarded
+    // individually so a future native change cannot disable the whole compat transport.
+    let applied = false;
+    try { if (typeof dash.setUseNC === "function") { dash.setUseNC(false); applied = true; } } catch (_error) {}
+    try { if (typeof dash.setUseP2P === "function") { dash.setUseP2P(false); applied = true; } } catch (_error) {}
+    return applied ? next : held;
   }
   function releasePeerLoading(held) {
     if (!held) return;

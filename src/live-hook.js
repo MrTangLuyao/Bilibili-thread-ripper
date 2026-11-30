@@ -6,7 +6,7 @@
   // opt in explicitly.
   if (!/^live\.bilibili\.com$/i.test(root.location?.hostname || "") && root.__BTR_TEST_ALLOW_LIVE__ !== true) return;
   // The clip pages (/web-cut/) play finished recordings, which are replay-hook.js's job.
-  if (/^\/web-cut\//i.test(root.location?.pathname || "") && root.__BTR_TEST_ALLOW_LIVE__ !== true) return;
+  if (/^\/web-cut(?:\/|$)/i.test(root.location?.pathname || "") && root.__BTR_TEST_ALLOW_LIVE__ !== true) return;
 
   const CHANNEL = "__BILI_RANGE_ACCELERATOR_V1__";
   const INSTALL_FLAG = "__biliThreadRipperLiveInstalled";

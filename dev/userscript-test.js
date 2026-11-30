@@ -236,10 +236,10 @@ async function showMain(panel) {
     // The version sits under the title in small print.
     assert.equal(await panel.locator(".name .version").textContent(), `v${version}`);
     assert.equal(await panel.locator("#enabled").isChecked(), true);
-    // 音频加速, 剧集加速 and 直播加速 sit in a block of their own, the first two with a line of
+    // 音频加速, 剧集加速 and 直播加速 sit in a block of their own, each with a line of
     // explanation: audio and episodes are sped up by default, live rooms only once switched on.
     assert.deepEqual(await panel.locator(".accel-controls input").evaluateAll(nodes => nodes.map(node => [node.id, node.checked])), [["audio-acceleration", true], ["episode-enabled", true], ["live-enabled", false]]);
-    assert.deepEqual(await panel.locator(".accel-controls .row-help").evaluateAll(nodes => nodes.map(node => node.closest(".row").querySelector("input").id)), ["audio-acceleration", "episode-enabled"]);
+    assert.deepEqual(await panel.locator(".accel-controls .row-help").evaluateAll(nodes => nodes.map(node => node.closest(".row").querySelector("input").id)), ["audio-acceleration", "episode-enabled", "live-enabled"]);
     assert.equal(await panel.locator(".notice-controls #live-enabled").count(), 0);
     // The panel shows the script's own icon.
     assert.equal(await panel.locator("img.logo").getAttribute("src"), `data:image/png;base64,${fs.readFileSync(path.join(root, "icons/icon-128.png")).toString("base64")}`);
@@ -329,12 +329,11 @@ async function showMain(panel) {
     assert.deepEqual(await bubble(audioHelp), { shown: true, low: false, inside: true });
     await page.keyboard.press("Tab");
     assert.deepEqual(await bubble(audioHelp), { shown: false });
-    // The name itself belongs to the switch. A row without an explanation has no question mark.
+    // The name itself belongs to the switch.
     await audioRow.locator(".row-name").click();
     await page.waitForFunction(() => __biliThreadRipperDebug.getSettings().audioAcceleration === false);
     await audioRow.locator(".row-name").click();
     await page.waitForFunction(() => __biliThreadRipperDebug.getSettings().audioAcceleration === true);
-    assert.equal(await panel.locator(".row", { has: page.locator("#live-enabled") }).locator(".row-help").count(), 0);
     // Every bubble of every page stays inside the panel.
     for (const name of ["network", "buffer", "interface", "features"]) {
       await showTab(panel, name);

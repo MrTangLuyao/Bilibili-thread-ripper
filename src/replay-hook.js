@@ -10,7 +10,7 @@
   // for a segment, downloads the ones after it in parallel (hedged across the nodes that
   // provably serve the same bytes) into memory; the page's own requests are then answered
   // from there. Requests it has nothing for go to the network as before.
-  if (!(/^live\.bilibili\.com$/i.test(root.location?.hostname || "") && /^\/web-cut\//i.test(root.location?.pathname || ""))
+  if (!(/^live\.bilibili\.com$/i.test(root.location?.hostname || "") && /^\/web-cut(?:\/|$)/i.test(root.location?.pathname || ""))
     && root.__BTR_TEST_ALLOW_REPLAY__ !== true) return;
 
   const CHANNEL = "__BILI_RANGE_ACCELERATOR_V1__";
@@ -428,8 +428,8 @@
     if (jumped) {
       const keep = new Set([list.segments[index]?.url, list.mapUrl, ...ahead.map((segment) => segment.url)]);
       for (const [url, item] of cache) {
-        if (item.done || item.waiters > 0 || keep.has(url)) continue;
-        item.stop.abort(new DOMException("回放位置已改变", "AbortError"));
+        if (item.waiters > 0 || keep.has(url)) continue;
+        if (!item.done) item.stop.abort(new DOMException("回放位置已改变", "AbortError"));
         cache.delete(url);
       }
     }
@@ -478,6 +478,29 @@
     schedulePublish();
   }
 
+  // Read at most 4 MiB of a candidate playlist, cancelling immediately if the first chunk does
+  // not begin with #EXTM3U so an unbounded binary stream is never buffered in full.
+  async function readPlaylistText(response) {
+    const reader = response.body?.getReader?.();
+    if (!reader) return response.text();
+    const decoder = new TextDecoder();
+    const first = await reader.read();
+    if (first.done || !first.value?.byteLength) return "";
+    const head = decoder.decode(first.value, { stream: true });
+    if (!looksLikePlaylist(head)) { reader.cancel().catch(() => {}); return ""; }
+    const chunks = [head];
+    let size = first.value.byteLength;
+    while (size < 4 * 1024 * 1024) {
+      const next = await reader.read();
+      if (next.done) break;
+      size += next.value.byteLength;
+      chunks.push(decoder.decode(next.value, { stream: true }));
+    }
+    if (size >= 4 * 1024 * 1024) { reader.cancel().catch(() => {}); return ""; }
+    chunks.push(decoder.decode());
+    return chunks.join("");
+  }
+
   // ---- fetch: the page's downloader, and hls.js if it is ever set up with fetch ----
   root.fetch = function (input, init) {
     let url = "";
@@ -498,7 +521,7 @@
         const plausible = !/^(?:video|audio|image|font)\/|json|javascript|css|html|wasm/i.test(type)
           && (length > 0 ? length < 4 * 1024 * 1024 : /^(?:text\/|application\/octet-stream|$)/i.test(type));
         if (!named && !plausible) return;
-        response.clone().text().then((text) => { if (looksLikePlaylist(text)) registerPlaylist(response.url || url, text); }).catch(() => {});
+        readPlaylistText(response.clone()).then((text) => { if (looksLikePlaylist(text)) registerPlaylist(response.url || url, text); }).catch(() => {});
       }).catch(() => {});
       return pending;
     }

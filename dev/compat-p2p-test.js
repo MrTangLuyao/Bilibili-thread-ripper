@@ -77,6 +77,14 @@
       video.dispatchEvent(new Event("timeupdate"));
       output.steps.olderCoreUnharmed = player.transportActive && player.getDebug().peerLoading === "untouched";
       player.destroy();
+
+      // A core whose setters throw still keeps compat transport working.
+      core = { ...plain, setUseNC() { throw new Error("changed"); }, setUseP2P() { throw new Error("changed"); } };
+      player = newPlayer();
+      await settle();
+      video.dispatchEvent(new Event("timeupdate"));
+      output.steps.throwingSettersUnharmed = player.transportActive && player.getDebug().peerLoading === "untouched";
+      player.destroy();
     } catch (error) { output.error = String(error?.stack || error); }
     finish();
   });
