@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili 线程撕裂者
 // @namespace    https://github.com/MrTangLuyao/Bilibili-thread-ripper
-// @version      2026.11.15.1
+// @version      2026.12.1.1
 // @description  解决海外B站卡顿的最后一个脚本
 // @icon         https://raw.githubusercontent.com/MrTangLuyao/Bilibili-thread-ripper/main/icons/icon-128.png
 // @author       MrTangLuyao
@@ -132,10 +132,10 @@ const chrome = (() => {
     return loads[area];
   };
   // What the storage now holds after a change, from this tab or from another one.
-  const settle = (area, value) => {
+  const settle = (area, value, mirror = true) => {
     const before = cache[area] || {};
     cache[area] = value;
-    keepCopy(area, value);
+    if (mirror) keepCopy(area, value);
     notify(diff(before, value), area);
   };
 
@@ -157,7 +157,9 @@ const chrome = (() => {
     const next = { ...stored };
     if (op === "set") Object.assign(next, value);
     else for (const key of value) delete next[key];
-    settle(area, next);
+    // Other same-origin frames learn of the write from the localStorage mirror; publish it
+    // only after the manager write completes so they read the new value.
+    settle(area, next, false);
     return backend.change(area, op, value).then((result) => settle(area, result));
   });
   const storageArea = (area) => ({
@@ -177,11 +179,15 @@ const chrome = (() => {
     }
   });
 
-  // Another tab changed something.
+  // Another tab or same-origin frame changed something.
   addEventListener("storage", (event) => {
-    if (backend !== localBackend || !event.key?.startsWith(PREFIX)) return;
+    if (!event.key?.startsWith(PREFIX)) return;
     const area = event.key.slice(PREFIX.length);
-    if (AREAS.includes(area) && cache[area]) settle(area, parse(event.newValue));
+    if (!AREAS.includes(area) || !cache[area]) return;
+    if (backend === localBackend) settle(area, parse(event.newValue));
+    // Managers without GM_addValueChangeListener (e.g. Userscripts): a visible same-origin
+    // player iframe may never receive a focus event after settings change in the parent page.
+    else if (!mark.split(" ").includes("live")) backend.load(area).then((value) => settle(area, value, false), () => {});
   });
   document.addEventListener("btr-userscript-storage-change", (event) => {
     let message = null;
@@ -274,6 +280,88 @@ const chrome = (() => {
     return output;
   }
 
+  // The bytes the compatibility mode delivered, kept in memory (native-range-transport.js).
+  // Bilibili's player empties its whole buffer when it seeks to a place it has not buffered,
+  // what lies after the old position included, and then asks for the same bytes again.
+  //
+  // Each file (the key) keeps byte ranges that never overlap: new bytes only fill the gaps,
+  // so 1-4 and then 2-5 are held once. A request is answered only when the ranges hold every
+  // byte of it; otherwise it is downloaded as before. Past the limit, the ranges used least
+  // recently go first. Bytes go in and come out as copies: the caller keeps its own buffer.
+  function createRangeCache(limitBytes) {
+    const limit = Math.max(0, Number(limitBytes) || 0);
+    const files = new Map();
+    let size = 0, clock = 0;
+    function drop(key) {
+      const file = files.get(key);
+      if (!file) return;
+      for (const piece of file.pieces) size -= piece.bytes.byteLength;
+      files.delete(key);
+    }
+    function evict() {
+      while (size > limit) {
+        let oldest = null, owner = null;
+        for (const [key, file] of files) {
+          for (const piece of file.pieces) if (!oldest || piece.used < oldest.used) { oldest = piece; owner = key; }
+        }
+        if (!oldest) return;
+        const file = files.get(owner);
+        file.pieces.splice(file.pieces.indexOf(oldest), 1);
+        size -= oldest.bytes.byteLength;
+        if (!file.pieces.length) files.delete(owner);
+      }
+    }
+    return {
+      // The bytes from start to end (both included) and the file's length, or null.
+      get(key, start, end) {
+        const file = files.get(key);
+        if (!file || !(end >= start) || end >= file.total) return null;
+        const output = new Uint8Array(end - start + 1), used = [];
+        let at = start;
+        for (const piece of file.pieces) {
+          if (piece.end < at) continue;
+          if (piece.start > at) return null;
+          const to = Math.min(piece.end, end);
+          output.set(piece.bytes.subarray(at - piece.start, to - piece.start + 1), at - start);
+          used.push(piece);
+          at = to + 1;
+          if (at > end) break;
+        }
+        if (at <= end) return null;
+        clock += 1;
+        for (const piece of used) piece.used = clock;
+        return { bytes: output, total: file.total };
+      },
+      put(key, start, bytes, total) {
+        const end = start + bytes.byteLength - 1;
+        if (!bytes.byteLength || bytes.byteLength > limit || !Number.isSafeInteger(total) || end >= total) return;
+        let file = files.get(key);
+        // Another length is another file: what was kept of the old one is no use.
+        if (file && file.total !== total) { drop(key); file = null; }
+        if (!file) { file = { total, pieces: [] }; files.set(key, file); }
+        clock += 1;
+        const gaps = [];
+        let at = start;
+        for (const piece of file.pieces) {
+          if (piece.end < at) continue;
+          if (piece.start > end) break;
+          if (piece.start > at) gaps.push([at, piece.start - 1]);
+          at = Math.max(at, piece.end + 1);
+          if (at > end) break;
+        }
+        if (at <= end) gaps.push([at, end]);
+        for (const [from, to] of gaps) {
+          file.pieces.push({ start: from, end: to, bytes: bytes.slice(from - start, to - start + 1), used: clock });
+          size += to - from + 1;
+        }
+        file.pieces.sort((a, b) => a.start - b.start);
+        evict();
+      },
+      clear() { files.clear(); size = 0; },
+      get size() { return size; }
+    };
+  }
+
   function isBilibiliMediaUrl(value) {
     try {
       const url = new URL(value, root.location?.href);
@@ -359,6 +447,7 @@ const chrome = (() => {
 
   root.__BILI_RANGE_CORE__ = Object.freeze({
     concatChunks,
+    createRangeCache,
     formatSpeed,
     isBilibiliMediaUrl,
     normalizeCdnHost,
@@ -3986,7 +4075,7 @@ const chrome = (() => {
       playableQualities: () => selection.videos.map((item) => ({ id: Number(item.id) || 0, bandwidth: Number(item.bandwidth) || 0 })).filter((item) => item.id),
       video,
       getDebug: () => ({
-        version: "2026.11.15.1",
+        version: "2026.12.1.1",
         architecture: "bilibili-native-ui-progressive-mse-0.8-core",
         quality: qualityLabel(selectedVideo),
         qualityId: Number(selectedVideo?.id) || 0,
@@ -4068,6 +4157,9 @@ const chrome = (() => {
   // switching. Nothing is intercepted until a player of this mode is created.
   let active = null;
   let passthroughFetch = nativeFetch;
+  // The bytes a player keeps for its seeks (download()): about nine minutes of 1080P, or
+  // under two of 4K at 20 Mbps.
+  const MEMORY_LIMIT_BYTES = 256 * 1024 * 1024;
 
   function nativeCore(video) {
     const wrapper = root.player?.__core?.(), dash = wrapper?.getCorePlayer?.();
@@ -4077,6 +4169,37 @@ const chrome = (() => {
       throw new Error("原生播放器接口不兼容");
     }
     return dash;
+  }
+
+  // Bilibili's core can also take pieces from other viewers over WebRTC: NC, and the P2P it
+  // calls RP, each switched on for a share of the viewers by a remote setting. Those pieces
+  // never come through the requests BTR downloads, so they are not sped up. Overseas, where
+  // few viewers are near, the attempts mostly fail after seconds of waiting while the buffer
+  // runs low. The full takeover never uses them, and the live module turns them off too.
+  // While BTR speeds up a player, its core is told not to use them, and told again whenever
+  // Bilibili switches them back on; Bilibili's own choice comes back when BTR lets go.
+  function holdPeerLoading(wrapper, dash, held) {
+    if (typeof dash.setUseNC !== "function" && typeof dash.setUseP2P !== "function") return held;
+    let next = held;
+    if (next?.dash !== dash) {
+      // The core has setters only; Bilibili's choice for this viewer is in its strategy.
+      const strategy = wrapper?.components?.ncDisableStrategy;
+      next = { dash, nc: strategy?.isUseNC, p2p: strategy?.isUseP2P };
+    }
+    // Each setter is a plain assignment in Bilibili's core (its settings model), so it is
+    // simply made again at every look: Bilibili's configuration may run again. Guarded
+    // individually so a future native change cannot disable the whole compat transport.
+    let applied = false;
+    try { if (typeof dash.setUseNC === "function") { dash.setUseNC(false); applied = true; } } catch (_error) {}
+    try { if (typeof dash.setUseP2P === "function") { dash.setUseP2P(false); applied = true; } } catch (_error) {}
+    return applied ? next : held;
+  }
+  function releasePeerLoading(held) {
+    if (!held) return;
+    try {
+      if (typeof held.nc === "boolean") held.dash.setUseNC?.(held.nc);
+      if (typeof held.p2p === "boolean") held.dash.setUseP2P?.(held.p2p);
+    } catch (_error) {}
   }
 
   function nativeSwitchPending() {
@@ -4261,6 +4384,22 @@ const chrome = (() => {
     const { owner, range, track } = plan;
     if (signal?.aborted) throw signal.reason;
     if (owner.disposed) throw new DOMException("加速任务已停止", "AbortError");
+    // Bytes delivered before, asked for again after Bilibili's player emptied its buffer on a
+    // seek. Answered at once: dash.js takes a download faster than a few milliseconds (25 ms
+    // for the video in Bilibili's core) for a cache hit and leaves it out of its throughput,
+    // so this does not make the network look faster than it is.
+    const file = fileKey(plan.url);
+    const kept = owner.memory.get(file, range.start, range.end);
+    if (kept) {
+      // Not inside send(): an XHR never reports before send() has returned.
+      await null;
+      if (signal?.aborted) throw signal.reason;
+      if (owner.disposed) throw new DOMException("加速任务已停止", "AbortError");
+      progress(range.length, kept.total);
+      if (track.warmEnd || range.length > 64 * 1024) track.warmEnd = range.end + 1;
+      owner.remembered(track, range.length);
+      return { bytes: kept.bytes, headers: rangeHeaders(track, range, kept.total) };
+    }
     const controller = new AbortController();
     const cancel = () => controller.abort(signal.reason);
     signal?.addEventListener("abort", cancel, { once: true });
@@ -4292,12 +4431,9 @@ const chrome = (() => {
       const bytes = core.concatChunks(chunks, received);
       // The init segment and the index are small and come first; media follows them.
       if (track.warmEnd || range.length > 64 * 1024) track.warmEnd = range.end + 1;
+      owner.memory.put(file, range.start, bytes, total);
       owner.delivered(track, result);
-      return { bytes, headers: new Headers({
-        "Content-Type": track.representation.mimeType || track.representation.mime_type || `${track.kind}/mp4`,
-        "Content-Length": String(range.length), "Content-Range": `bytes ${range.start}-${range.end}/${total}`,
-        "Accept-Ranges": "bytes"
-      }) };
+      return { bytes, headers: rangeHeaders(track, range, total) };
     } catch (error) {
       track.warmEnd = 0;
       if (!controller.signal.aborted && !owner.disposed) owner.failed(error, track);
@@ -4308,6 +4444,22 @@ const chrome = (() => {
       owner.jobs.delete(controller);
       track.jobs?.delete(controller);
     }
+  }
+
+  function rangeHeaders(track, range, total) {
+    return new Headers({
+      "Content-Type": track.representation.mimeType || track.representation.mime_type || `${track.kind}/mp4`,
+      "Content-Length": String(range.length), "Content-Range": `bytes ${range.start}-${range.end}/${total}`,
+      "Accept-Ranges": "bytes"
+    });
+  }
+
+  // A file is known by its name: the same file has other paths on other servers
+  // (/upgcxcode/… and /v1/resource/upgcxcode/…), and each quality, codec and audio track of
+  // a video is a file of its own.
+  function fileKey(url) {
+    try { const path = new URL(url).pathname; return path.slice(path.lastIndexOf("/") + 1); }
+    catch (_error) { return String(url); }
   }
 
   function responseURL(response, url) {
@@ -4487,10 +4639,12 @@ const chrome = (() => {
     installInterception();
     if (active) active.destroy();
     let tracks = [], lastVideo = null, lastAudio = null;
-    let delivered = 0, failures = 0, nativeSwitchRequests = 0;
+    let delivered = 0, failures = 0, nativeSwitchRequests = 0, remembered = 0, rememberedBytes = 0;
     let qualityState = "", guardedDash = null, releaseGuard = null;
-    let coreWaitStarted = null, coreWaitTimer = null;
+    let coreWaitStarted = null, coreWaitTimer = null, peers = null;
     const cache = new Map(), jobs = new Set(), timeline = [];
+    // What this player was delivered, for its seeks (download()). A new player starts empty.
+    const memory = core.createRangeCache(MEMORY_LIMIT_BYTES);
     let lastError = "";
     const settings = () => core.normalizeSettings(options.getSettings());
     // In English for the diagnostic copy; an error goes in as the message it was thrown with.
@@ -4596,6 +4750,11 @@ const chrome = (() => {
           releaseGuard = attachQualityGuard(dash, video, note, unavailable);
           guardedDash = dash;
         }
+        const held = holdPeerLoading(root.player?.__core?.(), dash, peers);
+        if (held !== peers) {
+          peers = held;
+          note("peer loading off", `Bilibili had NC ${peers.nc}, P2P ${peers.p2p}`);
+        }
         const quality = root.player?.getQuality?.();
         const value = `${quality?.nowQ}/${quality?.newQ}/${quality?.realQ}`;
         if (value !== qualityState) { qualityState = value; note("native quality now/target/rendered", value); }
@@ -4619,7 +4778,7 @@ const chrome = (() => {
       return 0;
     }
     const owner = {
-      disposed: false, jobs, settings, sampleQuality,
+      disposed: false, jobs, memory, settings, sampleQuality,
       track: url => tracks.find(track => urls(track.representation).some(candidate => pathOf(candidate) === pathOf(url))) || outsideTrack(url),
       resolver(url, track) {
         const parsed = new URL(url), key = parsed.pathname + parsed.search;
@@ -4639,6 +4798,13 @@ const chrome = (() => {
         delivered++;
         note("native range delivered", `${track.kind} ${result.byteLength} bytes / ${result.pieceCount} pieces`);
         options.onSegment?.({ kind: track.kind, bytes: result.byteLength, pieces: result.pieceCount, hosts: result.hosts });
+        publish();
+      },
+      remembered(track, bytes) {
+        if (owner.disposed) return;
+        remembered++;
+        rememberedBytes += bytes;
+        note("native range from memory", `${track.kind} ${bytes} bytes`);
         publish();
       },
       nativeSwitchRequest() {
@@ -4663,7 +4829,9 @@ const chrome = (() => {
         owner.disposed = true;
         clearTimeout(coreWaitTimer); coreWaitTimer = null;
         releaseGuard?.(); releaseGuard = null; guardedDash = null;
+        releasePeerLoading(peers); peers = null;
         for (const controller of jobs) controller.abort();
+        memory.clear();
         events.abort();
         if (active === owner) active = null;
         // The native media source, buffers, playback position and pause state are untouched.
@@ -4700,6 +4868,8 @@ const chrome = (() => {
           return d ? n / d : 0;
         })(),
         acceleratedRanges: delivered, failedRanges: failures, nativeSwitchRequests, filesOutsidePlayinfo: outside.size,
+        peerLoading: peers ? `off, Bilibili had NC ${peers.nc} P2P ${peers.p2p}` : "untouched",
+        memoryRanges: remembered, memoryRangeBytes: rememberedBytes, memoryBytes: memory.size,
         nativeQuality: qualityState, nativeSwitchPending: nativeSwitchPending(), activeRequests: jobs.size,
         mediaSourceReplacements: 0, timeline: timeline.slice() })
     });
@@ -4922,6 +5092,17 @@ const chrome = (() => {
     [/直播分片长度不对：?\s*收到\s*([^，,]*?)\s*[，,]\s*应为\s*/g, "live segment length wrong: got $1, expected "],
     [/没有可用直播节点/g, "no usable live node"],
     [/直播分片总超时/g, "live segment timed out"],
+    // Replay: replay-hook.js, on the live clip pages.
+    [/回放节点探测超时/g, "replay node probe timed out"],
+    [/回放分片响应异常：?\s*/g, "replay segment failed: "],
+    [/回放分片只返回了一部分/g, "replay segment came back partial"],
+    [/回放分片首字节超时/g, "replay segment first byte timed out"],
+    [/回放分片为空/g, "replay segment empty"],
+    [/回放分片长度不对：?\s*收到\s*([^，,]*?)\s*[，,]\s*应为\s*/g, "replay segment length wrong: got $1, expected "],
+    [/没有可用的回放节点/g, "no usable replay node"],
+    [/回放分片总超时/g, "replay segment timed out"],
+    [/回放位置已改变/g, "replay position changed"],
+    [/回放加速已关闭/g, "replay acceleration off"],
     [/直播/g, "live"],
     // 自动线程数: idm-downloader.js, and the stalls native-mse-player.js reports to it.
     [/开头已经跟上，?\s*线程数降到\s*(\d+)/g, "start caught up, down to $1"],
@@ -5408,6 +5589,8 @@ const chrome = (() => {
       return pairs([
         ["transport", `revision ${count(p.transportRevision)}, quality guard ${yesNo(bool(p.nativeQualityGuard))} (revision ${count(p.qualityGuardRevision)})`],
         ["ranges", `${count(p.acceleratedRanges)} served, ${count(p.failedRanges)} failed, ${count(p.activeRequests)} active`],
+        ["peer loading", word(p.peerLoading)],
+        ["memory", `${count(p.memoryRanges)} ranges from memory (${size(p.memoryRangeBytes)}), ${size(p.memoryBytes)} kept`],
         ["switch requests", count(p.nativeSwitchRequests)],
         ["switch pending", yesNo(bool(p.nativeSwitchPending))],
         ["quality pick", `downloaded ${downloaded > 0 ? qn(downloaded) : "n/a"}, ${menuState(video.nativeQuality)}, core now/target/rendered ${word(p.nativeQuality)}`],
@@ -5807,7 +5990,7 @@ const chrome = (() => {
         <div class="title">
           <div class="name">
             <h1>线程撕裂者</h1>
-            <span class="version">v2026.11.15.1${SCRIPT_CHANNEL === "canary" ? '<b class="canary">Canary</b>' : ""}</span>
+            <span class="version">v2026.12.1.1${SCRIPT_CHANNEL === "canary" ? '<b class="canary">Canary</b>' : ""}</span>
           </div>
           <a id="github-link" class="github-link" href="${PROJECT_URL}" target="_blank" rel="noopener noreferrer" title="在 GitHub 上查看项目" aria-label="在 GitHub 上查看项目">${GITHUB_ICON}</a>
           <button id="theme" class="theme-toggle" type="button" data-value="auto">${THEME_ICONS}</button>
@@ -5833,7 +6016,7 @@ const chrome = (() => {
           <h2 class="block-title">运行状态</h2>
           <button class="run-state" type="button" disabled>
             <span><b id="active-count">0</b> 条线程</span>
-            <b class="run-speed">0 KB/s</b>${CHEVRON_ICON}
+            <b class="run-speed">0 KB/s</b><span class="live-progress" hidden></span>${CHEVRON_ICON}
           </button>
         </div>
       </div>
@@ -5899,7 +6082,7 @@ const chrome = (() => {
             </div>
             <div class="block" data-needs-enabled>
               <h2 class="block-title">加速范围</h2>
-              <section class="accel-controls list" aria-label="加速范围">${switchRow("音频加速", "audio-acceleration", "关掉后只加速视频，音频照常下载。")}${switchRow("剧集加速", "episode-enabled", "加速番剧、电影、纪录片等剧集，\n使用兼容模式。")}${switchRow("直播加速（实验性）", "live-enabled")}
+              <section class="accel-controls list" aria-label="加速范围">${switchRow("音频加速", "audio-acceleration", "关掉后只加速视频，音频照常下载。")}${switchRow("剧集加速", "episode-enabled", "加速番剧、电影、纪录片等剧集，\n使用兼容模式。")}${switchRow("直播加速（实验性）", "live-enabled", "加速直播，也加速直播回放剪辑页\n（live.bilibili.com/web-cut）的播放和下载。")}
               </section>
             </div>
             <div class="block" data-needs-enabled>
@@ -6068,13 +6251,15 @@ const chrome = (() => {
     .debug-copy-text[hidden] { display: none; }
     /* 运行状态. Where BTR 统计信息 can be opened (a page with a player), the card is the way
        to it and says so with an arrow. */
-    .run-state { display: flex; align-items: baseline; gap: 10px; width: 100%; padding: 12px 16px; border: 0; border-radius: 12px; background: var(--surface); color: var(--label); font: inherit; font-size: 13px; text-align: left; cursor: pointer; transition: background 160ms ease; }
+    .run-state { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; width: 100%; padding: 12px 16px; border: 0; border-radius: 12px; background: var(--surface); color: var(--label); font: inherit; font-size: 13px; text-align: left; cursor: pointer; transition: background 160ms ease; }
     .run-state:hover { background: var(--hover); }
     .run-state:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
     .run-state:disabled { background: var(--surface); cursor: default; }
     .run-state:disabled svg { display: none; }
     .run-state svg { flex: none; align-self: center; width: 16px; height: 16px; color: var(--muted); transform: rotate(-90deg); }
     .run-speed { margin-left: auto; }
+    .live-progress { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+    .live-progress[hidden] { display: none; }
     .run-state b { color: var(--text); font-size: 15px; font-weight: 700; font-variant-numeric: tabular-nums; }
     /* 恢复默认设置 and 关闭 stay at the bottom of every page of the panel, solid for the content
        scrolling under them. */
@@ -6163,6 +6348,21 @@ const chrome = (() => {
   let latestSettings = null;
   let latestStats = null;
 
+  // The live room's controls and its /blanc/ player can be in different same-origin frames.
+  // Discover the current documents on each read so a replaced player leaves no stale stats.
+  function liveModules() {
+    const modules = [];
+    const visit = (view) => {
+      try {
+        const api = view.__biliThreadRipperLiveDebug;
+        if (api && typeof api.getStats === "function") modules.push({ view, api });
+        for (let i = 0; i < view.frames.length; i += 1) visit(view.frames[i]);
+      } catch (_error) { /* A cross-origin frame owns its own page. */ }
+    };
+    visit(root);
+    return modules;
+  }
+
   // Everything needed to look into a report, as English text to paste into an issue. This only
   // gathers the facts; diagnostic-report.js lays them out (and translates what is left in
   // Chinese, such as BTR's own error messages). The facts carry no cookie values, no account
@@ -6187,7 +6387,7 @@ const chrome = (() => {
       timeOrigin: performance.timeOrigin,
       now: performance.now(),
       btr: read("btr", () => ({
-        version: "2026.11.15.1",
+        version: "2026.12.1.1",
         channel: SCRIPT_CHANNEL,
         otherBuild: ["stable", "canary"].includes(otherScript()) ? otherScript() : "",
         scriptManager: document.documentElement?.getAttribute("data-btr-userscript-manager") || "",
@@ -6230,15 +6430,8 @@ const chrome = (() => {
         // The live player often sits in a live.bilibili.com iframe, where its module runs with
         // its own clock. Another site's frame cannot be read, and is no module of ours.
         const modules = [];
-        const views = [root];
-        for (const frame of document.querySelectorAll("iframe")) {
-          try { if (frame.contentWindow) views.push(frame.contentWindow); } catch (_error) {}
-        }
         let frames = 0;
-        for (const view of views) {
-          let api = null;
-          try { api = view.__biliThreadRipperLiveDebug; } catch (_error) {}
-          if (!api || typeof api.getStats !== "function") continue;
+        for (const { view, api } of liveModules()) {
           const frame = view === root ? "top" : `iframe ${++frames}`;
           read(`live ${frame}`, () => modules.push({
             frame,
@@ -6411,6 +6604,7 @@ const chrome = (() => {
     const hostError = $("host-error");
     const activeCount = $("active-count");
     const totalSpeed = panel.querySelector(".run-speed");
+    const liveProgress = panel.querySelector(".live-progress");
     let customHosts = [];
 
     const save = (update) => post("settings-update", update);
@@ -6628,8 +6822,20 @@ const chrome = (() => {
     };
     const refresh = () => {
       const from = { ...shown };
-      shown.threads = Math.max(0, Math.trunc(Number(latestStats?.activeThreads) || 0));
-      shown.speed = Math.max(0, Number(latestStats?.totalSpeedBps) || 0);
+      if (root.__biliThreadRipperLiveDebug) {
+        const samples = liveModules().map(({ api }) => api.getStats());
+        shown.threads = samples.reduce((total, sample) => total + Math.max(0, Math.trunc(Number(sample?.activeThreads) || 0)), 0);
+        shown.speed = samples.reduce((total, sample) => total + Math.max(0, Number(sample?.totalSpeedBps) || 0), 0);
+        const served = samples.reduce((total, sample) => total + Math.max(0, Math.trunc(Number(sample?.acceleratedRequests) || 0)), 0);
+        liveProgress.hidden = !latestSettings?.liveEnabled;
+        const nativePlayback = samples.some((sample) => sample?.playerState === "native-hls")
+          && !samples.some((sample) => sample?.playerState === "ready");
+        liveProgress.textContent = nativePlayback ? "浏览器原生 HLS 播放" : `已加速 ${served} 个分片`;
+      } else {
+        shown.threads = Math.max(0, Math.trunc(Number(latestStats?.activeThreads) || 0));
+        shown.speed = Math.max(0, Number(latestStats?.totalSpeedBps) || 0);
+        post("get-stats");
+      }
       root.cancelAnimationFrame(rollFrame);
       if (still() || (from.threads === shown.threads && from.speed === shown.speed)) showRunState(shown.threads, shown.speed);
       else {
@@ -6643,7 +6849,6 @@ const chrome = (() => {
         };
         rollFrame = root.requestAnimationFrame(roll);
       }
-      post("get-stats");
     };
     const timer = setInterval(refresh, 400);
     const onKey = (event) => { if (event.key === "Escape") close(); };
@@ -7353,7 +7558,7 @@ const chrome = (() => {
 
   const FULL_ARCHITECTURE = "bilibili-native-ui-progressive-mse-0.8-core";
   const stats = {
-    version: "2026.11.15.1",
+    version: "2026.12.1.1",
     architecture: FULL_ARCHITECTURE,
     mode: settings.mode,
     playerState: "waiting",
@@ -9397,7 +9602,7 @@ const chrome = (() => {
           bans: bans.map((ban) => ({ ...ban }))
         }, null, 1);
       },
-      version: "2026.11.15.1"
+      version: "2026.12.1.1"
     })
   });
   publish();
@@ -9408,8 +9613,7 @@ const chrome = (() => {
   "use strict";
 
   // The parts of the live module that carry logic: playlist parsing, P2P/proxy URL handling
-  // and the host pool, plus a room playinfo parser that only the tests use. No DOM and no
-  // timers, so dev tests can run all of it in Node.
+  // and the host pool. No DOM and no timers, so dev tests can run all of it in Node.
 
   // fMP4 HLS nodes that accept each other's signatures, verified by probing real streams
   // (2026-09): a segment signed for one of them downloads from all of them with HTTP 206,
@@ -9460,36 +9664,8 @@ const chrome = (() => {
     return match ? `${match[1]}//${match[2]}${match[3]}` : "";
   }
 
-  // The playurl of getRoomPlayInfo, flattened to one entry per protocol/format/codec.
-  function parseRoomPlayInfo(payload) {
-    const playurl = payload?.data?.playurl_info?.playurl
-      || payload?.result?.playurl_info?.playurl
-      || payload?.playurl_info?.playurl;
-    const out = [];
-    for (const stream of playurl?.stream || []) {
-      for (const format of stream.format || []) {
-        for (const codec of format.codec || []) {
-          const urls = (codec.url_info || [])
-            .map((info) => ({ host: String(info?.host || ""), extra: String(info?.extra || "") }))
-            .filter((info) => info.host && !isP2pUrl(info.host));
-          if (!urls.length || !codec.base_url) continue;
-          out.push({
-            protocol: String(stream.protocol_name || ""),
-            format: String(format.format_name || ""),
-            codec: String(codec.codec_name || ""),
-            qn: Number(codec.current_qn) || 0,
-            acceptQn: Array.isArray(codec.accept_qn) ? codec.accept_qn.map(Number) : [],
-            baseUrl: String(codec.base_url),
-            urls
-          });
-        }
-      }
-    }
-    return out;
-  }
-
   function segmentNumber(name) {
-    const match = /(\d+)\.m4s$/i.exec(String(name || ""));
+    const match = /(\d+)\.m4s$/i.exec(String(name || "").split(/[?#]/, 1)[0]);
     return match ? Number(match[1]) : 0;
   }
 
@@ -9517,6 +9693,39 @@ const chrome = (() => {
       duration = 0;
     }
     return { mapUrl, segments, lastNum: segments.at(-1)?.num || 0 };
+  }
+
+  // A finished recording (a replay on the clip pages) rather than a live window: it says it
+  // ends, or calls itself VOD. The live module leaves these alone; the replay module takes them.
+  function isVodPlaylist(text) {
+    return /^#EXT-X-ENDLIST\b/m.test(String(text || "")) || /^#EXT-X-PLAYLIST-TYPE:\s*VOD\b/im.test(String(text || ""));
+  }
+
+  // A replay playlist: like parseM3u8, but every segment keeps its place and its start time,
+  // whatever its file is called (.m4s or .ts), so a request for one can tell what comes next.
+  function parseVodPlaylist(text, playlistUrl) {
+    const parsed = parseM3u8(text, playlistUrl);
+    let start = 0;
+    const segments = parsed.segments.map((segment, index) => {
+      const item = { url: segment.url, index, start, duration: segment.duration };
+      start += segment.duration;
+      return item;
+    });
+    return { mapUrl: parsed.mapUrl, segments, duration: start };
+  }
+
+  // The segments to fetch ahead of the one at `index`: everything up to `seconds` of video
+  // after it, at most `limit` of them.
+  function segmentsAhead(segments, index, seconds, limit) {
+    const list = [];
+    const from = segments[index];
+    if (!from) return list;
+    const until = from.start + from.duration + Math.max(0, Number(seconds) || 0);
+    for (let i = index + 1; i < segments.length && list.length < limit; i += 1) {
+      if (segments[i].start >= until) break;
+      list.push(segments[i]);
+    }
+    return list;
   }
 
   // Node health for one live stream. Live pieces are one second long, so the pool acts
@@ -9593,9 +9802,11 @@ const chrome = (() => {
     isLivePlaylistUrl,
     isLiveSegmentUrl,
     isP2pUrl,
+    isVodPlaylist,
     parseM3u8,
-    parseRoomPlayInfo,
+    parseVodPlaylist,
     segmentNumber,
+    segmentsAhead,
     unwrapProxyUrl
   });
 })(globalThis);
@@ -9608,6 +9819,8 @@ const chrome = (() => {
   // every bilibili page, so the hostname decides. The dev fixtures run on 127.0.0.1 and
   // opt in explicitly.
   if (!/^live\.bilibili\.com$/i.test(root.location?.hostname || "") && root.__BTR_TEST_ALLOW_LIVE__ !== true) return;
+  // The clip pages (/web-cut/) play finished recordings, which are replay-hook.js's job.
+  if (/^\/web-cut(?:\/|$)/i.test(root.location?.pathname || "") && root.__BTR_TEST_ALLOW_LIVE__ !== true) return;
 
   const CHANNEL = "__BILI_RANGE_ACCELERATOR_V1__";
   const INSTALL_FLAG = "__biliThreadRipperLiveInstalled";
@@ -9650,10 +9863,9 @@ const chrome = (() => {
 
   // ---- stats for the settings panel ----
   const stats = {
-    version: "2026.11.15.1",
+    version: "2026.12.1.1",
     architecture: "live-segment-ripper",
     mode: "live",
-    playerState: "waiting",
     quality: "直播",
     bufferedAhead: 0,
     acceleratedRequests: 0,
@@ -9678,22 +9890,41 @@ const chrome = (() => {
     events.push({ at: Math.round(performance.now()), level, what, detail: String(detail).slice(0, 200) });
     if (events.length > 60) events.shift();
   }
-  const activeTransfers = new Map();
-  let transferSequence = 1;
+  let activeTransfers = 0;
+  // Bytes received in the last second, including transfers shorter than one panel poll.
+  const byteBuckets = new Map();
+  function recordBytes(count) {
+    const tick = Math.floor(performance.now() / 100);
+    byteBuckets.set(tick, (byteBuckets.get(tick) || 0) + count);
+    schedulePublish();
+  }
   let publishTimer = null;
-  function publish() {
-    clearTimeout(publishTimer);
-    publishTimer = null;
-    const now = Date.now();
-    stats.activeThreads = activeTransfers.size;
-    stats.totalSpeedBps = Math.round([...activeTransfers.values()].reduce((sum, item) => now - item.at < 2000 ? sum + item.bps : sum, 0));
+  function getStats() {
+    const tick = Math.floor(performance.now() / 100);
+    let bytes = 0;
+    for (const [at, count] of byteBuckets) {
+      if (tick - at >= 10) byteBuckets.delete(at);
+      else bytes += count;
+    }
+    stats.activeThreads = activeTransfers;
+    stats.totalSpeedBps = bytes;
     if (context) {
       stats.cdnHosts = context.pool.status();
       stats.discoveredCdns = stats.cdnHosts.length;
       stats.healthyCdns = stats.cdnHosts.filter((item) => item.state === "healthy").length;
       stats.blockedCdns = stats.cdnHosts.filter((item) => ["blocked", "banned"].includes(item.state)).length;
     }
-    root.postMessage({ channel: CHANNEL, type: "stats", payload: { ...stats } }, "*");
+    let playerState = "waiting";
+    if (settingsLoaded && !liveOn()) playerState = "disabled";
+    else if (liveOn() && typeof root.document?.querySelectorAll === "function"
+      && Array.from(root.document.querySelectorAll("video")).some((video) => core.isLivePlaylistUrl(video.currentSrc))) playerState = "native-hls";
+    else if (context) playerState = "ready";
+    return { ...stats, playerState };
+  }
+  function publish() {
+    clearTimeout(publishTimer);
+    publishTimer = null;
+    root.postMessage({ channel: CHANNEL, type: "stats", payload: getStats() }, "*");
   }
   function schedulePublish() {
     if (!publishTimer) publishTimer = setTimeout(publish, 250);
@@ -9734,7 +9965,6 @@ const chrome = (() => {
     const extra = settings.mode === "custom" ? settings.customHosts : core.KNOWN_FMP4_HOSTS;
     for (const host of extra) if (host !== origin) pool.add(host, false);
     context = { key, pool, cache: new Map(), lastNum: 0, mapUrl: "", probing: false, speculativeMisses: 0, prefetchQueue: [], inflightPrefetch: 0, urgentInflight: 0, abort: new AbortController() };
-    stats.playerState = "ready";
     remember("info", "took over", origin ? `stream from ${origin}` : "");
     schedulePublish();
     return context;
@@ -9785,8 +10015,7 @@ const chrome = (() => {
 
   async function attemptSegment(ctx, url, host, signal) {
     const startedAt = performance.now();
-    const transferId = transferSequence++;
-    activeTransfers.set(transferId, { at: Date.now(), bps: 0 });
+    activeTransfers += 1;
     schedulePublish();
     let received = 0;
     try {
@@ -9817,11 +10046,7 @@ const chrome = (() => {
           }
           chunks.push(value);
           received += value.byteLength;
-          const item = activeTransfers.get(transferId);
-          if (item) {
-            item.bps = received * 1000 / Math.max(1, performance.now() - startedAt);
-            item.at = Date.now();
-          }
+          recordBytes(value.byteLength);
         }
         clearTimeout(firstByteTimer);
       } else {
@@ -9829,6 +10054,7 @@ const chrome = (() => {
         firstByteMs = performance.now() - startedAt;
         chunks.push(body);
         received = body.byteLength;
+        recordBytes(received);
       }
       if (signal?.aborted) throw new DOMException("已取消", "AbortError");
       if (received <= 0) throw new Error("直播分片为空");
@@ -9845,7 +10071,7 @@ const chrome = (() => {
       if (error?.name !== "AbortError" && Number(error?.status) !== 404) ctx.pool.failure(host, received);
       throw error;
     } finally {
-      activeTransfers.delete(transferId);
+      activeTransfers -= 1;
       schedulePublish();
     }
   }
@@ -9947,8 +10173,11 @@ const chrome = (() => {
     if (!liveOn() || requestedKey !== latestPlaylistKey) return;
     // Only fMP4 media playlists: a master playlist or a TS stream is not the module's business.
     if (/#EXT-X-STREAM-INF/.test(text) || !/#EXT-X-MAP/.test(text)) return;
+    // A finished recording is no live window: prefetching "the announced window" of one would
+    // queue hours of segments.
+    if (core.isVodPlaylist(text)) return;
     const parsed = core.parseM3u8(text, playlistUrl);
-    if (!parsed.segments.length || !parsed.segments.every((segment) => /\.m4s$/i.test(segment.name))) return;
+    if (!parsed.segments.length || !parsed.segments.every((segment) => /\.m4s$/i.test(new URL(segment.url).pathname))) return;
     const ctx = contextFor(playlistUrl);
     ctx.lastNum = Math.max(ctx.lastNum, parsed.lastNum);
     if (parsed.mapUrl) {
@@ -9968,8 +10197,9 @@ const chrome = (() => {
         pending += 1;
       }
     }
-    if (!pending && parsed.lastNum > 0 && ctx.speculativeMisses < 6) {
-      const last = parsed.segments.at(-1);
+    const last = parsed.segments.at(-1);
+    // A signed segment can have a different query for every sequence number.
+    if (!pending && parsed.lastNum > 0 && ctx.speculativeMisses < 6 && !new URL(last.url).search) {
       const nextUrl = last.url.replace(`${last.num}.m4s`, `${last.num + 1}.m4s`);
       if (!ctx.cache.has(nextUrl)) {
         enqueuePrefetch(ctx, nextUrl, {
@@ -10047,9 +10277,10 @@ const chrome = (() => {
   }
 
   root.fetch = function (input, init) {
+    if (!liveOn()) return nativeFetch(input, init);
     let url = "";
-    try { url = input instanceof Request ? input.url : String(input); } catch (_error) {}
-    if (!liveOn() || !url) return nativeFetch(input, init);
+    try { url = new URL(input instanceof Request ? input.url : input, root.document?.baseURI || root.location?.href).href; }
+    catch (_error) { return nativeFetch(input, init); }
     const method = String(init?.method || (input instanceof Request ? input.method : "GET")).toUpperCase();
     if (method !== "GET") return nativeFetch(input, init);
     const rewritten = rewriteUrl(url);
@@ -10108,7 +10339,6 @@ const chrome = (() => {
       }
       if (!liveOn()) {
         dropContext();
-        stats.playerState = "disabled";
       } else if (previous.mode !== settings.mode || previous.customHosts.join() !== settings.customHosts.join()) {
         // A new CDN choice means a new node pool; the next playlist builds it.
         dropContext();
@@ -10127,9 +10357,688 @@ const chrome = (() => {
         cached: context.cache.size,
         hosts: context.pool.status()
       },
-      getStats: () => ({ ...stats }),
+      getStats,
       getEvents: () => events.map((event) => ({ ...event })),
-      version: "2026.11.15.1"
+      version: "2026.12.1.1"
+    })
+  });
+  publish();
+})(globalThis);
+
+/* src/replay-hook.js */
+(function installReplayHook(root) {
+  "use strict";
+
+  // The replay module: the live clip pages (live.bilibili.com/web-cut/…) play finished
+  // recordings of a stream through hls.js — a VOD playlist of segments that hls.js loads
+  // one at a time over XMLHttpRequest with a 20-second buffer, and that the page's 下载
+  // button loads five at a time with fetch, all from the one node Bilibili handed out.
+  // Overseas each of those requests is slow on its own, so the page stalls and downloads
+  // crawl. This module reads every replay playlist the page loads and, once the page asks
+  // for a segment, downloads the ones after it in parallel (hedged across the nodes that
+  // provably serve the same bytes) into memory; the page's own requests are then answered
+  // from there. Requests it has nothing for go to the network as before.
+  if (!(/^live\.bilibili\.com$/i.test(root.location?.hostname || "") && /^\/web-cut(?:\/|$)/i.test(root.location?.pathname || ""))
+    && root.__BTR_TEST_ALLOW_REPLAY__ !== true) return;
+
+  const CHANNEL = "__BILI_RANGE_ACCELERATOR_V1__";
+  const INSTALL_FLAG = "__biliThreadRipperReplayInstalled";
+  const core = root.__BILI_LIVE_CORE__;
+  const rangeCore = root.__BILI_RANGE_CORE__;
+  if (!core || !rangeCore || typeof root.fetch !== "function" || root[INSTALL_FLAG]) return;
+  Object.defineProperty(root, INSTALL_FLAG, { value: true });
+
+  const nativeFetch = root.fetch.bind(root);
+  // How far ahead of the segment the page last asked for: in seconds of video, and at most
+  // this many segments.
+  const AHEAD_SECONDS = 90;
+  const AHEAD_LIMIT = 48;
+  // Downloaded segments nobody has asked for yet stop the prefetch at this size.
+  const CACHE_BYTES = 256 * 1024 * 1024;
+  // A served segment is kept briefly, for a retry of the same request, then let go.
+  const SERVED_KEEP_MS = 10000;
+  // A prefetched segment nobody asked for is dropped after this; its signature may expire.
+  const UNSERVED_KEEP_MS = 5 * 60 * 1000;
+  // The second node starts on a segment when the first has sent nothing by then, or failed.
+  const HEDGE_FIRST_BYTE_MS = 1500;
+  const FIRST_BYTE_TIMEOUT_MS = 6000;
+  const SEGMENT_TIMEOUT_MS = 45000;
+  const PROBE_BYTES = 4096;
+  const PROBE_TIMEOUT_MS = 5000;
+  const PLAYLIST_LIMIT = 8;
+  const BILIVIDEO_HOST_RE = /(?:^|\.)bilivideo\.(?:com|cn|net)$/i;
+
+  let settings = rangeCore.normalizeSettings({});
+  let settingsLoaded = false;
+  // Rides on 直播加速: off until the saved settings have arrived, and then only if the viewer
+  // switched that on.
+  const replayOn = () => settingsLoaded && settings.enabled && settings.liveEnabled;
+  const parallel = () => Math.min(16, Math.max(4, Math.trunc(Number(settings.concurrency)) || 8));
+
+  // ---- stats for the settings panel, in the live module's shape ----
+  const stats = {
+    version: "2026.12.1.1",
+    architecture: "replay-segment-ripper",
+    mode: "live",
+    playerState: "waiting",
+    quality: "直播回放",
+    bufferedAhead: 0,
+    acceleratedRequests: 0,
+    acceleratedBytes: 0,
+    parallelSubrequests: 0,
+    activeThreads: 0,
+    totalSpeedBps: 0,
+    threadSpeeds: [],
+    discoveredCdns: 0,
+    healthyCdns: 0,
+    blockedCdns: 0,
+    cdnHosts: [],
+    lastHost: "",
+    lastError: "",
+    lastErrorAt: null,
+    takeoverError: null
+  };
+  const events = [];
+  function remember(level, what, detail = "") {
+    events.push({ at: Math.round(performance.now()), level, what, detail: String(detail).slice(0, 200) });
+    if (events.length > 60) events.shift();
+  }
+  const activeTransfers = new Map();
+  let transferSequence = 1;
+  let publishTimer = null;
+
+  // ---- state ----
+  // playlist URL -> { url, segments: [{url, index, start, duration}], mapUrl, cursor }
+  const playlists = new Map();
+  // segment (or init map) URL -> { list, index }; index -1 is the init map
+  const segmentIndex = new Map();
+  // origin host -> { origin, pool, probing }
+  const pools = new Map();
+  // segment URL -> { promise, done, bytes, at, servedAt, waiters, stop }
+  const cache = new Map();
+  let queue = [];
+  let inflight = 0;
+  let urgent = 0;
+  let activeList = null;
+
+  const hostnameOf = (value) => { try { return new URL(value).hostname.toLowerCase(); } catch (_error) { return ""; } };
+  const absolute = (value) => { try { return new URL(String(value), root.location?.href).href; } catch (_error) { return ""; } };
+  const swapHost = (url, host) => { const u = new URL(url); u.hostname = host; u.port = ""; return u.href; };
+  const isPlaylistUrl = (url) => /m3u8/i.test(String(url || ""));
+  // An address without its query (signatures) for the event log.
+  const addressOnly = (url) => { try { const u = new URL(url); return `${u.hostname}${u.pathname}`; } catch (_error) { return ""; } };
+  // The first few media requests that matched no known segment, for the event log: what to
+  // look at when nothing is accelerated.
+  let unmatchedNoted = 0;
+  function noteUnmatched(url) {
+    if (unmatchedNoted >= 5 || !/\.(?:m4s|ts|mp4|m4v|m4a|aac)(?:[?#]|$)/i.test(url)) return;
+    unmatchedNoted += 1;
+    remember("info", "unmatched media request", addressOnly(url));
+  }
+  const looksLikePlaylist =(text) => typeof text === "string" && /^\s*#EXTM3U/.test(text.slice(0, 64));
+  const abortError = () => new DOMException("已取消", "AbortError");
+
+  function unservedBytes() {
+    let total = 0;
+    for (const item of cache.values()) if (item.done && !item.servedAt) total += item.bytes;
+    return total;
+  }
+
+  function getStats() {
+    const now = Date.now();
+    stats.activeThreads = activeTransfers.size;
+    stats.parallelSubrequests = activeTransfers.size;
+    stats.threadSpeeds = [...activeTransfers.values()].filter((item) => now - item.at < 2000).map((item) => Math.round(item.bps));
+    stats.totalSpeedBps = stats.threadSpeeds.reduce((sum, bps) => sum + bps, 0);
+    stats.cdnHosts = [...pools.values()].flatMap((entry) => entry.pool.status());
+    stats.discoveredCdns = stats.cdnHosts.length;
+    stats.healthyCdns = stats.cdnHosts.filter((item) => item.state === "healthy").length;
+    stats.blockedCdns = stats.cdnHosts.filter((item) => ["blocked", "banned"].includes(item.state)).length;
+    // Seconds of video downloaded ahead of the segment last asked for.
+    let ahead = 0;
+    if (activeList && activeList.cursor >= 0) {
+      for (let i = activeList.cursor + 1; i < activeList.segments.length; i += 1) {
+        const item = cache.get(activeList.segments[i].url);
+        if (!item?.done) break;
+        ahead += activeList.segments[i].duration;
+      }
+    }
+    stats.bufferedAhead = Math.round(ahead);
+    return { ...stats };
+  }
+  function publish() {
+    clearTimeout(publishTimer);
+    publishTimer = null;
+    root.postMessage({ channel: CHANNEL, type: "stats", payload: getStats() }, "*");
+  }
+  function schedulePublish() {
+    if (!publishTimer) publishTimer = setTimeout(publish, 250);
+  }
+
+  // ---- playlists ----
+  function forgetList(list) {
+    for (const [url, ref] of segmentIndex) if (ref.list === list) segmentIndex.delete(url);
+    if (activeList === list) activeList = null;
+  }
+
+  function registerPlaylist(playlistUrl, text) {
+    if (!replayOn() || !playlistUrl) return;
+    // A master playlist only names the media playlists, which hls.js loads next. Everything on
+    // the clip pages is a recording, so a media playlist without an end marker is taken too.
+    if (/#EXT-X-STREAM-INF/.test(text)) { remember("info", "master playlist", addressOnly(playlistUrl)); return; }
+    const parsed = core.parseVodPlaylist(text, playlistUrl);
+    if (!parsed.segments.length) { remember("info", "playlist ignored", `no segments: ${addressOnly(playlistUrl)}`); return; }
+    const previous = playlists.get(playlistUrl);
+    if (previous) { forgetList(previous); playlists.delete(playlistUrl); }
+    const list = { url: playlistUrl, segments: parsed.segments, mapUrl: parsed.mapUrl, cursor: -1 };
+    playlists.set(playlistUrl, list);
+    for (const segment of parsed.segments) segmentIndex.set(segment.url, { list, index: segment.index });
+    if (parsed.mapUrl) segmentIndex.set(parsed.mapUrl, { list, index: -1 });
+    while (playlists.size > PLAYLIST_LIMIT) {
+      const [oldestUrl, oldest] = playlists.entries().next().value;
+      playlists.delete(oldestUrl);
+      forgetList(oldest);
+    }
+    probeCandidates(poolFor(parsed.segments[0].url), parsed.segments[0].url);
+    stats.playerState = "ready";
+    remember("info", "replay playlist", `${parsed.segments.length} segments, ${Math.round(parsed.duration)} s${core.isVodPlaylist(text) ? "" : " (no end marker)"}: ${addressOnly(playlistUrl)} → ${addressOnly(parsed.segments[0].url)}`);
+    schedulePublish();
+  }
+
+  // ---- nodes ----
+  // The node Bilibili handed out is always in. Other nodes join only after a probe shows they
+  // serve the very same bytes for a segment of this recording: in the custom CDN mode the
+  // servers the viewer picked, otherwise, for a bilivideo origin, the fMP4 node group whose
+  // signatures the live module found shared.
+  function poolFor(url) {
+    const origin = hostnameOf(url);
+    let entry = pools.get(origin);
+    if (entry) return entry;
+    const pool = core.createHostPool({
+      onBan(host) { remember("warn", "node banned", host); }
+    });
+    pool.add(origin, true);
+    const extra = settings.mode === "custom" ? settings.customHosts : BILIVIDEO_HOST_RE.test(origin) ? core.KNOWN_FMP4_HOSTS : [];
+    for (const host of extra) if (host !== origin) pool.add(host, false);
+    entry = { origin, pool, probing: false };
+    pools.set(origin, entry);
+    probeCandidates(entry, url);
+    return entry;
+  }
+
+  function withTimeout(task, ms, message) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new DOMException(message, "TimeoutError")), ms);
+    return task(controller.signal).finally(() => clearTimeout(timer));
+  }
+
+  async function readHead(url, signal) {
+    const response = await nativeFetch(url, { headers: { Range: `bytes=0-${PROBE_BYTES - 1}` }, credentials: "omit", cache: "no-store", signal });
+    if (response.status !== 200 && response.status !== 206) {
+      response.body?.cancel?.().catch?.(() => {});
+      throw Object.assign(new Error(`HTTP ${response.status}`), { status: response.status });
+    }
+    const reader = response.body?.getReader?.();
+    if (!reader) return new Uint8Array(await response.arrayBuffer()).slice(0, PROBE_BYTES);
+    const chunks = [];
+    let size = 0;
+    while (size < PROBE_BYTES) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      size += value.byteLength;
+    }
+    reader.cancel().catch(() => {});
+    const bytes = new Uint8Array(size);
+    let offset = 0;
+    for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+    return bytes.slice(0, PROBE_BYTES);
+  }
+
+  function sameBytes(a, b) {
+    if (!a.byteLength || a.byteLength !== b.byteLength) return false;
+    for (let i = 0; i < a.byteLength; i += 1) if (a[i] !== b[i]) return false;
+    return true;
+  }
+
+  async function probeCandidates(entry, sampleUrl) {
+    if (entry.probing) return;
+    const candidates = entry.pool.unproven();
+    if (!candidates.length) return;
+    entry.probing = true;
+    try {
+      const reference = await withTimeout((signal) => readHead(sampleUrl, signal), PROBE_TIMEOUT_MS, "回放节点探测超时");
+      await Promise.allSettled(candidates.map(async (host) => {
+        const startedAt = performance.now();
+        try {
+          const head = await withTimeout((signal) => readHead(swapHost(sampleUrl, host), signal), PROBE_TIMEOUT_MS, "回放节点探测超时");
+          if (sameBytes(head, reference)) {
+            entry.pool.success(host, performance.now() - startedAt, 0);
+            remember("info", "node joined", host);
+          } else {
+            // Other bytes under the same name: never to be used. Two empty failures ban.
+            entry.pool.failure(host, 0);
+            entry.pool.failure(host, 0);
+          }
+        } catch (_error) {
+          entry.pool.failure(host, 0);
+        }
+      }));
+    } catch (error) {
+      remember("warn", "probe reference failed", error?.message || error);
+    } finally {
+      entry.probing = false;
+      schedulePublish();
+    }
+  }
+
+  // ---- downloads ----
+  async function attemptSegment(entry, url, host, signal, onFirstByte) {
+    const startedAt = performance.now();
+    const transferId = transferSequence++;
+    activeTransfers.set(transferId, { at: Date.now(), bps: 0 });
+    schedulePublish();
+    let received = 0;
+    try {
+      const response = await nativeFetch(host === entry.origin ? url : swapHost(url, host), { credentials: "omit", cache: "no-store", signal });
+      if (response.status !== 200 && response.status !== 206) {
+        response.body?.cancel?.().catch?.(() => {});
+        throw Object.assign(new Error(`回放分片响应异常：HTTP ${response.status}`), { status: response.status });
+      }
+      // Nothing here asks for a range, so a 206 is only acceptable when it covers the file.
+      const contentRange = rangeCore.parseContentRange(response.headers.get("content-range"));
+      if (response.status === 206 && (!contentRange || contentRange.start !== 0 || contentRange.total === null || contentRange.end !== contentRange.total - 1)) {
+        throw new Error("回放分片只返回了一部分");
+      }
+      const reader = response.body?.getReader?.();
+      const chunks = [];
+      let firstByteMs = 0;
+      if (reader) {
+        const firstByteTimer = setTimeout(() => reader.cancel(new DOMException("回放分片首字节超时", "TimeoutError")).catch(() => {}), FIRST_BYTE_TIMEOUT_MS);
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (!firstByteMs) {
+              firstByteMs = performance.now() - startedAt;
+              clearTimeout(firstByteTimer);
+              onFirstByte?.();
+            }
+            chunks.push(value);
+            received += value.byteLength;
+            const item = activeTransfers.get(transferId);
+            if (item) {
+              item.bps = received * 1000 / Math.max(1, performance.now() - startedAt);
+              item.at = Date.now();
+            }
+          }
+        } finally {
+          clearTimeout(firstByteTimer);
+        }
+      } else {
+        const body = new Uint8Array(await response.arrayBuffer());
+        firstByteMs = performance.now() - startedAt;
+        onFirstByte?.();
+        chunks.push(body);
+        received = body.byteLength;
+      }
+      if (signal?.aborted) throw abortError();
+      if (received <= 0) throw new Error("回放分片为空");
+      const declared = response.status === 206 ? contentRange.total : Number(response.headers.get("content-length"));
+      if (Number.isFinite(declared) && declared > 0 && received !== declared) throw new Error(`回放分片长度不对：收到 ${received}，应为 ${declared}`);
+      const bytes = new Uint8Array(received);
+      let offset = 0;
+      for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+      const elapsed = Math.max(1, performance.now() - startedAt);
+      entry.pool.success(host, firstByteMs || elapsed, received * 1000 / elapsed);
+      stats.lastHost = host;
+      return { bytes, contentType: response.headers.get("content-type") || "video/mp4" };
+    } catch (error) {
+      if (error?.name !== "AbortError" && Number(error?.status) !== 404) entry.pool.failure(host, received);
+      throw error;
+    } finally {
+      activeTransfers.delete(transferId);
+      schedulePublish();
+    }
+  }
+
+  // One segment from the best node; the second-best starts on it too when the first has sent
+  // nothing after a while, or fails. Whichever finishes first wins, the other is cancelled.
+  async function downloadSegment(entry, url, outerSignal) {
+    // Only the origin and nodes whose probe matched its bytes: a node still untested (or that
+    // refused the probe) gets no segment, since replay signatures often hold on the origin only.
+    const healthy = new Set(entry.pool.status().filter((item) => item.state === "healthy").map((item) => item.host));
+    const hosts = entry.pool.pick(4).filter((host) => host === entry.origin || healthy.has(host)).slice(0, 2);
+    if (!hosts.length) throw new Error("没有可用的回放节点");
+    const controllers = hosts.map(() => new AbortController());
+    const dropAll = (reason) => controllers.forEach((c) => { if (!c.signal.aborted) c.abort(reason); });
+    const onOuterAbort = () => dropAll(outerSignal.reason || abortError());
+    if (outerSignal?.aborted) onOuterAbort();
+    else outerSignal?.addEventListener("abort", onOuterAbort, { once: true });
+    const overall = setTimeout(() => dropAll(new DOMException("回放分片总超时", "TimeoutError")), SEGMENT_TIMEOUT_MS);
+    let startHedge = () => {};
+    const hedgeGate = new Promise((resolve) => { startHedge = resolve; });
+    const hedgeTimer = hosts.length > 1 ? setTimeout(startHedge, HEDGE_FIRST_BYTE_MS) : 0;
+    try {
+      const attempts = hosts.map((host, index) => (async () => {
+        if (index) {
+          await hedgeGate;
+          if (controllers[index].signal.aborted) throw abortError();
+        }
+        try {
+          return await attemptSegment(entry, url, host, controllers[index].signal, index ? null : () => clearTimeout(hedgeTimer));
+        } catch (error) {
+          if (!index) startHedge();
+          throw error;
+        }
+      })());
+      const winner = await Promise.any(attempts);
+      dropAll(new DOMException("并发副本已取消", "AbortError"));
+      return winner;
+    } catch (aggregate) {
+      throw aggregate?.errors?.find?.((error) => error?.name !== "AbortError") || aggregate?.errors?.at?.(-1) || aggregate;
+    } finally {
+      clearTimeout(overall);
+      clearTimeout(hedgeTimer);
+      startHedge();
+      outerSignal?.removeEventListener("abort", onOuterAbort);
+    }
+  }
+
+  function prune() {
+    const now = Date.now();
+    for (const [url, item] of cache) {
+      if (!item.done) continue;
+      if (item.servedAt ? now - item.servedAt > SERVED_KEEP_MS && segmentIndex.get(url)?.index !== -1 : now - item.at > UNSERVED_KEEP_MS) cache.delete(url);
+    }
+  }
+
+  function fetchIntoCache(url) {
+    let item = cache.get(url);
+    if (item) return item;
+    const stop = new AbortController();
+    item = { done: false, bytes: 0, at: Date.now(), servedAt: 0, waiters: 0, stop, promise: null };
+    const current = item;
+    item.promise = downloadSegment(poolFor(url), url, stop.signal).then((result) => {
+      current.done = true;
+      current.bytes = result.bytes.byteLength;
+      current.at = Date.now();
+      return result;
+    });
+    item.promise.catch(() => { if (cache.get(url) === current) cache.delete(url); });
+    cache.set(url, item);
+    return item;
+  }
+
+  function pump() {
+    const limit = urgent > 0 ? Math.max(2, parallel() >> 1) : parallel();
+    while (inflight < limit && queue.length && unservedBytes() < CACHE_BYTES) {
+      const next = queue.shift();
+      if (cache.has(next.url) || segmentIndex.get(next.url)?.list !== next.list) continue;
+      inflight += 1;
+      const item = fetchIntoCache(next.url);
+      const settled = () => {
+        inflight = Math.max(0, inflight - 1);
+        prune();
+        pump();
+        schedulePublish();
+      };
+      item.promise.then(settled, settled);
+    }
+  }
+
+  // The page asked for segment `index` of `list`: the window ahead of it is what to fetch
+  // next. Requests that only wander a little (the downloader's five workers finish out of
+  // order) move the window forward; a jump (a seek, another clip) starts it afresh and
+  // cancels downloads nobody waits for outside it.
+  function schedule(list, index) {
+    const jumped = activeList !== list || list.cursor < 0 || index < list.cursor - 8 || index > list.cursor + AHEAD_LIMIT;
+    list.cursor = jumped ? index : Math.max(list.cursor, index);
+    activeList = list;
+    const ahead = core.segmentsAhead(list.segments, list.cursor, AHEAD_SECONDS, AHEAD_LIMIT);
+    if (jumped) {
+      const keep = new Set([list.segments[index]?.url, list.mapUrl, ...ahead.map((segment) => segment.url)]);
+      for (const [url, item] of cache) {
+        if (item.waiters > 0 || keep.has(url)) continue;
+        if (!item.done) item.stop.abort(new DOMException("回放位置已改变", "AbortError"));
+        cache.delete(url);
+      }
+    }
+    queue = ahead.filter((segment) => !cache.has(segment.url)).map((segment) => ({ url: segment.url, list }));
+    pump();
+  }
+
+  // The bytes for one of the page's requests: from the cache, or downloaded now with the
+  // prefetch slowed so this one gets the bandwidth. The download goes on for the cache when
+  // the caller stops waiting.
+  async function obtain(url, signal) {
+    if (signal?.aborted) throw signal.reason || abortError();
+    const ref = segmentIndex.get(url);
+    const cached = cache.get(url);
+    const item = cached || fetchIntoCache(url);
+    const waiting = !item.done;
+    if (waiting) urgent += 1;
+    item.waiters += 1;
+    if (ref && ref.index >= 0) schedule(ref.list, ref.index);
+    let stopWaiting = () => {};
+    try {
+      const result = await (signal ? Promise.race([item.promise, new Promise((_resolve, reject) => {
+        stopWaiting = () => reject(signal.reason || abortError());
+        signal.addEventListener("abort", stopWaiting, { once: true });
+      })]) : item.promise);
+      if (!item.servedAt) {
+        stats.acceleratedRequests += 1;
+        stats.acceleratedBytes += result.bytes.byteLength;
+      }
+      item.servedAt = Date.now();
+      setTimeout(prune, SERVED_KEEP_MS + 50);
+      schedulePublish();
+      return result;
+    } finally {
+      signal?.removeEventListener("abort", stopWaiting);
+      item.waiters -= 1;
+      if (waiting) urgent = Math.max(0, urgent - 1);
+      pump();
+    }
+  }
+
+  function noteFailure(error) {
+    stats.lastError = String(error?.message || error).slice(0, 160);
+    stats.lastErrorAt = Math.round(performance.now());
+    remember("warn", "segment failed", stats.lastError);
+    schedulePublish();
+  }
+
+  // Read at most 4 MiB of a candidate playlist, cancelling immediately if the first chunk does
+  // not begin with #EXTM3U so an unbounded binary stream is never buffered in full.
+  async function readPlaylistText(response) {
+    const reader = response.body?.getReader?.();
+    if (!reader) return response.text();
+    const decoder = new TextDecoder();
+    const first = await reader.read();
+    if (first.done || !first.value?.byteLength) return "";
+    const head = decoder.decode(first.value, { stream: true });
+    if (!looksLikePlaylist(head)) { reader.cancel().catch(() => {}); return ""; }
+    const chunks = [head];
+    let size = first.value.byteLength;
+    while (size < 4 * 1024 * 1024) {
+      const next = await reader.read();
+      if (next.done) break;
+      size += next.value.byteLength;
+      chunks.push(decoder.decode(next.value, { stream: true }));
+    }
+    if (size >= 4 * 1024 * 1024) { reader.cancel().catch(() => {}); return ""; }
+    chunks.push(decoder.decode());
+    return chunks.join("");
+  }
+
+  // ---- fetch: the page's downloader, and hls.js if it is ever set up with fetch ----
+  root.fetch = function (input, init) {
+    let url = "";
+    try { url = absolute(input instanceof Request ? input.url : String(input)); } catch (_error) {}
+    if (!replayOn() || !url) return nativeFetch(input, init);
+    const method = String(init?.method || (input instanceof Request ? input.method : "GET")).toUpperCase();
+    if (method !== "GET") return nativeFetch(input, init);
+    if (!segmentIndex.has(url)) {
+      noteUnmatched(url);
+      // A playlist is known by its address or its content type; its text decides.
+      const pending = nativeFetch(input, init);
+      pending.then((response) => {
+        if (!response.ok) return;
+        const type = response.headers.get("content-type") || "";
+        const length = Number(response.headers.get("content-length"));
+        const named = isPlaylistUrl(url) || isPlaylistUrl(response.url) || /mpegurl/i.test(type);
+        // Otherwise only a small answer that is not obviously something else gets a look.
+        const plausible = !/^(?:video|audio|image|font)\/|json|javascript|css|html|wasm/i.test(type)
+          && (length > 0 ? length < 4 * 1024 * 1024 : /^(?:text\/|application\/octet-stream|$)/i.test(type));
+        if (!named && !plausible) return;
+        readPlaylistText(response.clone()).then((text) => { if (looksLikePlaylist(text)) registerPlaylist(response.url || url, text); }).catch(() => {});
+      }).catch(() => {});
+      return pending;
+    }
+    let ranged = false;
+    try { ranged = Boolean((init?.headers && new Headers(init.headers).get("range")) || (input instanceof Request && input.headers.get("range"))); } catch (_error) {}
+    if (ranged) return nativeFetch(input, init);
+    const signal = init?.signal || (input instanceof Request ? input.signal : null);
+    return obtain(url, signal).then((result) => {
+      const response = new Response(result.bytes.slice(), {
+        status: 200,
+        headers: { "Content-Type": result.contentType, "Content-Length": String(result.bytes.byteLength) }
+      });
+      try { Object.defineProperty(response, "url", { value: url }); } catch (_error) {}
+      return response;
+    }, (error) => {
+      if (error?.name === "AbortError" || signal?.aborted) throw error;
+      noteFailure(error);
+      return nativeFetch(input, init);
+    });
+  };
+
+  // ---- XMLHttpRequest: hls.js's default loader ----
+  // A segment request is held at send() until its bytes are in hand, then sent for real to a
+  // blob: address holding them, so the page still deals with a genuine XHR in every respect;
+  // its responseURL still names the segment. If the download fails, the request goes out to
+  // the original address exactly as the page made it.
+  const xhrPrototype = root.XMLHttpRequest?.prototype;
+  if (xhrPrototype) {
+    const nativeOpen = xhrPrototype.open;
+    const nativeSend = xhrPrototype.send;
+    const nativeAbort = xhrPrototype.abort;
+    const nativeSetRequestHeader = xhrPrototype.setRequestHeader;
+    const xhrState = new WeakMap();
+
+    xhrPrototype.open = function (method, url, async) {
+      const state = { method: String(method).toUpperCase(), url: absolute(url), async: arguments.length < 3 || async !== false, headers: [], ranged: false, held: false, aborted: false, stop: null };
+      xhrState.set(this, state);
+      try { delete this.responseURL; } catch (_error) {}
+      if (replayOn() && state.method === "GET" && !segmentIndex.has(state.url)) {
+        // Any text answer may be a playlist: the replay's playlist address need not end in
+        // .m3u8, so it is known by its content. Registered before the page's own handler so
+        // that the playlist is known by the time hls.js, reacting to it, asks for the first
+        // segment.
+        const xhr = this;
+        const onState = () => {
+          if (xhr.readyState !== 4) return;
+          xhr.removeEventListener("readystatechange", onState);
+          if (xhrState.get(xhr) !== state || xhr.status < 200 || xhr.status >= 300) return;
+          if (xhr.responseType !== "" && xhr.responseType !== "text") return;
+          try {
+            const text = xhr.responseText;
+            if (looksLikePlaylist(text)) registerPlaylist(xhr.responseURL || state.url, text);
+          } catch (_error) {}
+        };
+        this.addEventListener("readystatechange", onState);
+      }
+      return nativeOpen.apply(this, arguments);
+    };
+
+    xhrPrototype.setRequestHeader = function (name, value) {
+      const state = xhrState.get(this);
+      if (state) {
+        state.headers.push([name, value]);
+        if (String(name).toLowerCase() === "range") state.ranged = true;
+      }
+      return nativeSetRequestHeader.apply(this, arguments);
+    };
+
+    xhrPrototype.send = function () {
+      const state = xhrState.get(this);
+      if (!state || state.held || !replayOn() || state.method !== "GET" || !state.async || state.ranged || !segmentIndex.has(state.url)) {
+        if (state && !state.held && replayOn() && state.method === "GET") noteUnmatched(state.url);
+        return nativeSend.apply(this, arguments);
+      }
+      const xhr = this;
+      state.held = true;
+      state.stop = new AbortController();
+      obtain(state.url, state.stop.signal).then((result) => {
+        if (state.aborted || xhrState.get(xhr) !== state) return;
+        const blobUrl = URL.createObjectURL(new Blob([result.bytes], { type: result.contentType }));
+        xhr.addEventListener("loadend", () => setTimeout(() => URL.revokeObjectURL(blobUrl), 0), { once: true });
+        try { Object.defineProperty(xhr, "responseURL", { configurable: true, get: () => state.url }); } catch (_error) {}
+        nativeOpen.call(xhr, "GET", blobUrl, true);
+        nativeSend.call(xhr);
+      }, (error) => {
+        if (state.aborted || xhrState.get(xhr) !== state) return;
+        noteFailure(error);
+        nativeOpen.call(xhr, "GET", state.url, true);
+        for (const [name, value] of state.headers) nativeSetRequestHeader.call(xhr, name, value);
+        nativeSend.call(xhr);
+      });
+    };
+
+    xhrPrototype.abort = function () {
+      const state = xhrState.get(this);
+      if (state?.held && !state.aborted) {
+        state.aborted = true;
+        state.stop?.abort(abortError());
+      }
+      return nativeAbort.apply(this, arguments);
+    };
+  }
+
+  function dropAll() {
+    queue = [];
+    for (const item of cache.values()) if (!item.done) item.stop.abort(new DOMException("回放加速已关闭", "AbortError"));
+    cache.clear();
+    playlists.clear();
+    segmentIndex.clear();
+    pools.clear();
+    activeList = null;
+  }
+
+  root.addEventListener("message", (event) => {
+    if (event.source !== root || event.data?.channel !== CHANNEL) return;
+    if (event.data.type === "settings") {
+      const previous = settings;
+      settings = rangeCore.normalizeSettings(event.data.payload);
+      if (!settingsLoaded || previous.enabled !== settings.enabled || previous.liveEnabled !== settings.liveEnabled) {
+        settingsLoaded = true;
+        remember("info", "settings applied", replayOn() ? "on" : "off");
+      }
+      if (!replayOn()) {
+        dropAll();
+        stats.playerState = "disabled";
+      } else if (previous.mode !== settings.mode || previous.customHosts.join() !== settings.customHosts.join()) {
+        // A new CDN choice means new node pools; the next segment builds them.
+        pools.clear();
+      }
+      publish();
+    } else if (event.data.type === "get-stats") {
+      publish();
+    }
+  });
+
+  Object.defineProperty(root, "__biliThreadRipperLiveDebug", {
+    value: Object.freeze({
+      getContext: () => ({
+        key: activeList?.url ? new URL(activeList.url).pathname : "",
+        lastNum: activeList?.cursor ?? -1,
+        cached: cache.size,
+        hosts: [...pools.values()].flatMap((entry) => entry.pool.status())
+      }),
+      getStats,
+      getEvents: () => events.map((event) => ({ ...event })),
+      version: "2026.12.1.1"
     })
   });
   publish();
@@ -10278,16 +11187,12 @@ const chrome = (() => {
 
 /* user_scripts/adapter/loader.js */
 // Runs wherever the userscript manager puts the script. The accelerator itself has to run in
-// the bilibili page, so pageCode is started there. The manager's menu only sends a page
-// event that opens the settings panel.
-//
-// pageCode is called directly only when this script already runs as a page script (window
-// is the page's own). Otherwise it is injected as a script element: with any @grant,
-// Tampermonkey and Violentmonkey both wrap window in a sandbox that keeps globals to the
-// script, and in Violentmonkey's "content" mode (the one the header asks for) even
-// unsafeWindow is the content script's global rather than the page's.
+// the bilibili page, so pageCode is injected as a script element into the page's own world.
+// With any @grant, Tampermonkey and Violentmonkey wrap window in a sandbox; in content-script
+// modes (Violentmonkey's "content" mode, and Userscripts on macOS/iPadOS Safari) window is the
+// isolated content world and unsafeWindow may be absent or equal to that isolated window, so
+// injecting into the page is the only reliable way to reach Bilibili's player and fetch.
 const LOADED = "data-btr-userscript";
-const pageWindow = typeof unsafeWindow !== "undefined" && unsafeWindow ? unsafeWindow : window;
 // Which of the two scripts this is: the released one, or the Canary built from main.
 const CHANNEL = "stable" === "canary" ? "canary" : "stable";
 // Left on the page by the one of the two that found the other already running.
@@ -10361,6 +11266,9 @@ function inject() {
   script.textContent = source;
   document.documentElement.append(script);
   script.remove();
+  // Only fall back to running in-place if the manager explicitly put us in the page world
+  // and inline script injection was blocked (e.g. strict CSP without GM_addElement).
+  if (!injected() && typeof GM_info === "object" && GM_info?.injectInto === "page") pageCode();
   if (!injected()) console.error("BTR: 无法在页面里启动线程撕裂者");
 }
 
@@ -10378,8 +11286,7 @@ function start() {
   if (manager) document.documentElement.setAttribute(STORAGE_MARK, managerReportsChanges ? "manager live" : "manager");
   const described = describeManager();
   if (described) document.documentElement.setAttribute(MANAGER_MARK, described);
-  if (pageWindow === window) pageCode();
-  else inject();
+  inject();
 }
 
 if (document.documentElement) start();
