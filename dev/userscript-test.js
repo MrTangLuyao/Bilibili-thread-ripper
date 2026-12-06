@@ -345,6 +345,12 @@ async function showMain(panel) {
       }
     }
     // 音频加速 and the limit of 自动 are saved, and a slider off its default says so.
+    const smoothSwitch = panel.locator("#smooth-quality-switch");
+    assert.equal(await smoothSwitch.isChecked(), true);
+    await smoothSwitch.uncheck({ force: true });
+    await page.waitForFunction(() => __biliThreadRipperDebug.getSettings().smoothQualitySwitch === false);
+    await smoothSwitch.check({ force: true });
+    await page.waitForFunction(() => __biliThreadRipperDebug.getSettings().smoothQualitySwitch === true);
     await panel.locator("#audio-acceleration").uncheck({ force: true });
     await page.waitForFunction(() => __biliThreadRipperDebug.getSettings().audioAcceleration === false);
     await panel.locator("#auto-quality-max").fill("2");

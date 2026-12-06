@@ -26,7 +26,8 @@
   // The switches of 高级设置: the control's id, the setting it keeps, and whether that setting
   // is on until someone switches it off.
   const SWITCHES = [["auto-concurrency", "autoConcurrency", false], ["secondary-buffer", "secondaryBuffer", false],
-    ["audio-acceleration", "audioAcceleration", true], ["episode-enabled", "episodeEnabled", true], ["live-enabled", "liveEnabled", false],
+    ["audio-acceleration", "audioAcceleration", true], ["smooth-quality-switch", "smoothQualitySwitch", true],
+    ["episode-enabled", "episodeEnabled", true], ["live-enabled", "liveEnabled", false],
     ["block-international", "blockInternational", false], ["floating-button", "floatingButton", true]];
   // 自动清晰度的最高档; 0 is no limit.
   const QUALITY_NAMES = { 32: "480P", 64: "720P", 80: "1080P", 116: "1080P 60 帧", 120: "4K", 0: "不限" };
@@ -214,8 +215,8 @@
               </section>
             </div>
             <div class="block" data-needs-enabled>
-              <h2 class="block-title">自动清晰度</h2>
-              <section class="quality-controls list" aria-label="自动清晰度">${sliderRow("最高", "autoQualityMax", "quality-value", "菜单选“自动”时最高选到哪一档，\n只在全接管下生效。")}
+              <h2 class="block-title">清晰度</h2>
+              <section class="quality-controls list" aria-label="清晰度">${switchRow("平滑切换", "smooth-quality-switch", "全接管下先准备目标画质的分片，再切换画面。\n手动切换和自动清晰度都适用。")}${sliderRow("自动清晰度最高", "autoQualityMax", "quality-value", "菜单选“自动”时最高选到哪一档，\n只在全接管下生效。")}
               </section>
             </div>
             <div class="block" data-needs-enabled>

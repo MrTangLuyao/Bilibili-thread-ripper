@@ -1262,11 +1262,10 @@
       const target = wanted ? 0 : auto || left || syncedAutoQuality;
       if (target) syncedAutoQuality = target;
       remember("quality follow", `menu ${wanted || "auto"}, playing ${wanted || target || "default"}`);
-      // The quality for 自动 first, so that going back to 自动 restarts at most once.
-      settle((async () => {
-        if (target) await current.setAutoQuality?.(target);
-        await current.setQuality(wanted);
-      })());
+      // Record the automatic pick before leaving manual mode. Both setters record their
+      // intent synchronously, so an older async switch cannot reapply its menu choice.
+      const autoUpdate = target ? current.setAutoQuality?.(target) : null;
+      settle(Promise.all([autoUpdate, current.setQuality(wanted)]));
       return;
     }
     // While BTR plays, Bilibili's own player downloads nothing, so its pick only changes now
@@ -1287,14 +1286,13 @@
   // sets it on Bilibili's core: the menu shows it at once ("4K 超高清 自动"), and
   // syncNativeQuality plays it like any other pick of 自动.
   //
-  // A change of quality restarts BTR's playback at the same position, a pause of a few
-  // seconds, so the choice is made early and seldom:
+  // A change of quality needs a new video fragment. Keep the choice stable while the
+  // previous switch is being prepared or has yet to reach the playhead:
   //   - The first one of a video as soon as a speed is known, up or down: with the speed kept
   //     from the last videos that is while the video is still loading.
   //   - Up later when the connection carries a higher quality with room to spare.
   //   - Down when video has been downloading without a break for some seconds, still brings
-  //     less than the quality needs, and little is left ahead: the pause of the restart then
-  //     replaces the stall that was coming.
+  //     less than the quality needs, and little is left ahead.
   //   - Down one quality when little is left ahead and it has not grown for ten seconds of
   //     downloading without a break, or when the video ran out of data twice within two
   //     minutes and the speed does not say the connection is fine.
@@ -1350,7 +1348,7 @@
     // that had to be left, and the speed it was left at.
     // usedIn, usedOf: the bytes used and the bytes of finished requests lately, fading over
     // half a minute.
-    return { route, picked: false, proven: 0, tooMuch: null, stalls: [], session: 0, rebuffers: 0, changedAt: 0, refusedUntil: 0, samples: [], saturated: 0,
+    return { route, picked: false, proven: 0, tooMuch: null, stalls: [], session: 0, quality: 0, rebuffers: 0, changedAt: 0, refusedUntil: 0, samples: [], saturated: 0,
       usedIn: 0, usedOf: 0, seenEnded: videoBytesEnded, seenUsed: videoBytesUsed };
   }
   let autoDrive = freshAutoDrive("");
@@ -1471,8 +1469,12 @@
     const ahead = Number(stats.bufferedAhead) || 0;
     // A new quality or a new start is measured from its own first seconds.
     const session = Number(debug.sessionStarts) || 0, rebuffers = Number(debug.underflowRebuffers) || 0;
-    if (session !== autoDrive.session) { autoDrive.session = session; autoDrive.saturated = 0; }
-    else if (rebuffers > autoDrive.rebuffers) autoDrive.stalls.push(now);
+    const quality = Number(debug.qualityId) || 0;
+    if (session !== autoDrive.session || quality !== autoDrive.quality) {
+      autoDrive.session = session;
+      autoDrive.quality = quality;
+      autoDrive.saturated = 0;
+    } else if (rebuffers > autoDrive.rebuffers) autoDrive.stalls.push(now);
     autoDrive.rebuffers = rebuffers;
     autoDrive.stalls = autoDrive.stalls.filter((at) => now - at < AUTO_STALL_WINDOW_MS);
 
@@ -1485,6 +1487,7 @@
     if (speed.sustained) known = autoDrive.proven = speed.sustained;
     else if (!starved && speed.peak > known && !(speed.peak < autoDrive.proven * AUTO_BURST_BEYOND)) known = speed.peak;
     if (known && (Math.abs(known - kept.kbps) > kept.kbps * 0.1 || now - kept.at > AUTO_SPEED_REFRESH_MS)) keepAutoSpeed(known, now);
+    if (debug.qualitySwitching) return;
 
     const failed = autoDrive.tooMuch && known < autoDrive.tooMuch.kbps * AUTO_SPEED_HEADROOM ? allowed.indexOf(autoDrive.tooMuch.quality) : -1;
     const reachable = failed > 0 ? allowed.slice(0, failed) : allowed;
@@ -1514,7 +1517,6 @@
       }
     } else if (fit && reachable.indexOf(fit) > current && stats.playerState === "ready"
       && now - autoDrive.changedAt >= AUTO_SETTLE_MS && document.visibilityState !== "hidden") {
-      // Not in a tab nobody is looking at: the pause would only be heard.
       target = fit;
       why = "room to spare";
     }
@@ -1562,7 +1564,9 @@
       // which the menu already shows. It is confirmed once that quality plays; confirmed for
       // the quality still playing, the core's timeout stayed armed and set the menu back.
       const target = nativeQuality() || nativeAutoQuality();
-      const playingId = Number(player.getDebug?.()?.qualityId) || 0;
+      const debug = player.getDebug?.();
+      if (debug?.qualitySwitching) return;
+      const playingId = Number(debug?.qualityId) || 0;
       if (target && playingId !== target) return;
       resolvedSwitchToken = pending;
       if (!confirmRenderedQuality(wrapper, pending, target || playingId)) {

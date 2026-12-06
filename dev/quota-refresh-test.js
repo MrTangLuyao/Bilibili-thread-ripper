@@ -154,6 +154,7 @@
   // so the test can see which signature the downloads would use.
   let downloadedUrls = [];
   let downloadDelayMs = 20;
+  let failingVideo = "";
   root.__BILI_IDM_DOWNLOADER_FACTORY__ = {
     createDownloader: () => ({
       async downloadRange(range, resolver, options) {
@@ -163,6 +164,7 @@
         options.onStartupScheduled?.();
         await new Promise((resolve) => setTimeout(resolve, downloadDelayMs));
         if (options.signal?.aborted) throw new DOMException("aborted", "AbortError");
+        if (failingVideo && new URL(resolver.urls()[0]).pathname === failingVideo) throw new Error("target video is unavailable");
         downloadedUrls.push({ kind: options.kind, url: resolver.urls()[0] || "", segment: Math.round(range.start / 1000) - 1,
           startup: options.startup === true, single: options.maxConcurrency === 1 });
         if (typeof options.onOrderedChunk === "function") {
@@ -810,12 +812,48 @@
     return { errors, switched, deadlines, pass: !errors.length && switched && deadlines.length === 1 && deadlines[0] === 3000 };
   }
 
-  // Bilibili's core seeks back to a position it saved when it last reloaded its own source
-  // whenever the element reports new metadata. A drag no longer rebuilds the session, so it
-  // gives the core no such moment; a quality switch still does. After BTR once handed the
-  // video back at 30 s: a drag to 90 s stays in the session and stays at 90 s; a quality
-  // switch there must not end up at 30 s either; a real drag right after still counts; and a
-  // seek that matches no saved position is left alone.
+  async function smoothQualityKeepsAudioAndLatestChoice() {
+    const errors = [];
+    const player = startPlayer(31, {}, errors);
+    const playinfo = playinfoAt(1000);
+    playinfo.data.dash.video.push({ ...representation(64, "video/mp4", "avc1.640028", 1000000, 1000), height: 720 });
+    try {
+      await player.updatePlayinfo(playinfo);
+      const ready = await until(() => buffers.length === 2 && buffers.every((buffer) => buffer.ranges.at(-1)?.[1] >= 76)
+        && player.getDebug().playbackActivated, 4000);
+      const oldVideo = videoBuffer();
+      const audio = buffers.find((buffer) => buffer.kind === "audio");
+      const audioWrites = audio.appended.length;
+      downloadDelayMs = 150;
+      const superseded = player.setQuality(64);
+      await sleep(25);
+      const stillPlayingOld = player.getDebug().qualitySwitching && player.getDebug().qualityId === 80 && !removals.length;
+      await player.setQuality(80);
+      await superseded;
+      const canceled = !removals.length && !downloadedUrls.some((item) => item.url.includes("/64.m4s"));
+
+      failingVideo = "/64.m4s";
+      await player.setQuality(64);
+      const failedSafely = player.getDebug().qualityId === 80 && !removals.length && notes(player).includes("quality preparation failed");
+      failingVideo = "";
+      await player.setQuality(80);
+      await player.setQuality(64);
+      const switched = player.getDebug().qualityId === 64 && player.getDebug().sessionStarts === 1
+        && videoBuffer() === oldVideo && buffers.length === 2 && clock === 31 && playCalls === 0;
+      const audioUntouched = audio.appended.length === audioWrites && audio.ranges.at(-1)?.[1] >= 76
+        && removals.every((item) => item.kind === "video");
+      return { errors, ready, stillPlayingOld, canceled, failedSafely, switched, audioUntouched,
+        pass: !errors.length && ready && stillPlayingOld && canceled && failedSafely && switched && audioUntouched };
+    } finally {
+      failingVideo = "";
+      downloadDelayMs = 20;
+      player.destroy({ resumeNative: false });
+    }
+  }
+
+  // Bilibili's core restores a saved position on new metadata. An in-session drag does not
+  // emit it. With smooth switching disabled, even the legacy reload must keep the position
+  // after that drag. A real drag right after still counts.
   async function nativeRestoreAfterSeek() {
     const errors = [];
     const twoQualities = { data: { dash: {
@@ -829,7 +867,7 @@
     await until(() => downloadedUrls.filter((item) => item.kind === "video").length >= 2, 6000);
     first.destroy({ resumeNative: true });
     // The retake, as page-hook does it a few seconds later.
-    const player = startPlayer(30, {}, errors);
+    const player = startPlayer(30, {}, errors, false, { smoothQualitySwitch: false });
     await player.updatePlayinfo(twoQualities);
     await until(() => downloadedUrls.filter((item) => item.kind === "video").length >= 2, 6000);
     const sessions = player.getDebug().sessionStarts;
@@ -974,7 +1012,7 @@
   root.__runQuotaRefreshTest = async function runQuotaRefreshTest() {
     const result = document.getElementById("quota-refresh-result");
     const output = {};
-    for (const [name, scenario] of Object.entries({ scriptedQuota, fullBufferWaits, fullBufferWithNothingAhead, heldSegmentDiesWithItsSession, recoveryUnderALoweredLimit, aStallThatMeetsAFullBufferFails, decoderStallWithDataAhead, reportsTheViewersIntentWhileLoading, speedSetWhileLoadingIsKept, longWaitReadsAsPaused, refusedAutoplayReadsAsPaused, pauseDuringStartIsKept, viewersFirstPauseAfterTakeover, playDuringStartAfterPauseStarts, pauseDuringStartSurvivesQualitySwitch, pageStartsAStartNobodyPaused, backwardSeekKeepsBufferedRange, backwardSeekKeptToTheEnd, repeatedRefresh, olderAnswerKeepsNewerAddresses, olderAddressOfAnotherQuality, nativeRestoreAfterSeek, seekResetsHalfWrittenSegment, lateWriteAfterSeek, plainAudio })) {
+    for (const [name, scenario] of Object.entries({ scriptedQuota, fullBufferWaits, fullBufferWithNothingAhead, heldSegmentDiesWithItsSession, recoveryUnderALoweredLimit, aStallThatMeetsAFullBufferFails, decoderStallWithDataAhead, reportsTheViewersIntentWhileLoading, speedSetWhileLoadingIsKept, longWaitReadsAsPaused, refusedAutoplayReadsAsPaused, pauseDuringStartIsKept, viewersFirstPauseAfterTakeover, playDuringStartAfterPauseStarts, pauseDuringStartSurvivesQualitySwitch, pageStartsAStartNobodyPaused, backwardSeekKeepsBufferedRange, backwardSeekKeptToTheEnd, repeatedRefresh, olderAnswerKeepsNewerAddresses, olderAddressOfAnotherQuality, smoothQualityKeepsAudioAndLatestChoice, nativeRestoreAfterSeek, seekResetsHalfWrittenSegment, lateWriteAfterSeek, plainAudio })) {
       try { output[name] = await scenario(); }
       catch (error) { output[name] = { pass: false, crashed: String(error?.stack || error) }; }
     }
