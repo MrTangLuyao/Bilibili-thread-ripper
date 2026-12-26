@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili 线程撕裂者 Canary
 // @namespace    https://github.com/MrTangLuyao/Bilibili-thread-ripper
-// @version      2026.12.7.1
+// @version      2026.12.27.1
 // @description  测试版：跟着开发中的最新代码自动更新，可能不稳定。解决海外B站卡顿的最后一个脚本
 // @icon         https://raw.githubusercontent.com/MrTangLuyao/Bilibili-thread-ripper/main/icons/icon-128.png
 // @author       MrTangLuyao
@@ -2427,9 +2427,24 @@ const chrome = (() => {
     return fps >= 50 ? `${label} ${Math.round(fps)}帧` : label;
   }
 
-  function supported(representation, kind) {
-    try { return MediaSource.isTypeSupported(mimeFor(representation, kind)); }
-    catch (_error) { return false; }
+  function supported(representation, kind, full = true) {
+    const backup = representation?.backupUrl || representation?.backup_url || representation?.backup_url_list;
+    if (!core.isBilibiliMediaUrl(representationUrl(representation))
+      && !(Array.isArray(backup) && backup.some(core.isBilibiliMediaUrl))) return false;
+    // In compatibility mode Bilibili handles decoding and segment indexing.
+    if (!full) return true;
+    try {
+      const mime = mimeFor(representation, kind);
+      return mime.startsWith(kind + "/") && /codecs\s*=\s*[^;\s]+/i.test(mime)
+        && MediaSource.isTypeSupported(mime) && Boolean(segmentBase(representation));
+    } catch (_error) { return false; }
+  }
+
+  function hasPlayableTracks(dash, full = true) {
+    if (!Array.isArray(dash.video) || (dash.audio != null && !Array.isArray(dash.audio))) return false;
+    const audio = [].concat(dash.audio || [], dash.dolby?.audio || [], dash.flac?.audio || []);
+    return dash.video.some((item) => supported(item, "video", full))
+      && audio.some((item) => supported(item, "audio", full));
   }
 
   // The height of each quality, for a quality this browser cannot play in the codecs given.
@@ -2503,8 +2518,7 @@ const chrome = (() => {
     const base = representation?.segment_base || representation?.segmentBase || representation?.SegmentBase || {};
     const init = core.parseByteRange(base.initialization || base.Initialization || base.initialization_range);
     const index = core.parseByteRange(base.index_range || base.indexRange || base.IndexRange);
-    if (!init || !index) throw new Error("播放清单缺少初始化或 SIDX 字节范围");
-    return { init, index };
+    return init && index ? { init, index } : null;
   }
 
   function waitEvent(target, successName, errorName = "error", signal = null) {
@@ -3027,6 +3041,7 @@ const chrome = (() => {
       note(header ? "headers kept" : "headers requested", kind);
       if (!header) {
         const ranges = segmentBase(representation);
+        if (!ranges) throw new Error("播放清单缺少初始化或 SIDX 字节范围");
         const [initialization, indexBytes] = await Promise.all([
           downloader.downloadRange(ranges.init, resolver, { signal, parallel: false, kind: "meta" }),
           downloader.downloadRange(ranges.index, resolver, { signal, parallel: false, kind: "meta" })
@@ -4236,7 +4251,7 @@ const chrome = (() => {
       playableQualities: () => selection.videos.map((item) => ({ id: Number(item.id) || 0, bandwidth: Number(item.bandwidth) || 0 })).filter((item) => item.id),
       video,
       getDebug: () => ({
-        version: "2026.12.7.1",
+        version: "2026.12.27.1",
         architecture: "bilibili-native-ui-progressive-mse-0.8-core",
         quality: qualityLabel(presentedVideo()),
         qualityId: Number(presentedVideo()?.id) || 0,
@@ -4300,7 +4315,7 @@ const chrome = (() => {
   installNativeErrorGuard();
   installMediaSourceWatch();
   installCodecFailureGuard();
-  root.__BILI_NATIVE_MSE_PLAYER_FACTORY__ = Object.freeze({ createNativePlayer, playbackDeadlineAt, qualityLabel, selectRepresentations });
+  root.__BILI_NATIVE_MSE_PLAYER_FACTORY__ = Object.freeze({ createNativePlayer, playbackDeadlineAt, qualityLabel, selectRepresentations, hasPlayableTracks });
 })(globalThis);
 
 /* src/native-range-transport.js */
@@ -6154,7 +6169,7 @@ const chrome = (() => {
         <div class="title">
           <div class="name">
             <h1>线程撕裂者</h1>
-            <span class="version">v2026.12.7.1${SCRIPT_CHANNEL === "canary" ? '<b class="canary">Canary</b>' : ""}</span>
+            <span class="version">v2026.12.27.1${SCRIPT_CHANNEL === "canary" ? '<b class="canary">Canary</b>' : ""}</span>
           </div>
           <a id="github-link" class="github-link" href="${PROJECT_URL}" target="_blank" rel="noopener noreferrer" title="在 GitHub 上查看项目" aria-label="在 GitHub 上查看项目">${GITHUB_ICON}</a>
           <button id="theme" class="theme-toggle" type="button" data-value="auto">${THEME_ICONS}</button>
@@ -6551,7 +6566,7 @@ const chrome = (() => {
       timeOrigin: performance.timeOrigin,
       now: performance.now(),
       btr: read("btr", () => ({
-        version: "2026.12.7.1",
+        version: "2026.12.27.1",
         channel: SCRIPT_CHANNEL,
         otherBuild: ["stable", "canary"].includes(otherScript()) ? otherScript() : "",
         scriptManager: document.documentElement?.getAttribute("data-btr-userscript-manager") || "",
@@ -7722,7 +7737,7 @@ const chrome = (() => {
 
   const FULL_ARCHITECTURE = "bilibili-native-ui-progressive-mse-0.8-core";
   const stats = {
-    version: "2026.12.7.1",
+    version: "2026.12.27.1",
     architecture: FULL_ARCHITECTURE,
     mode: settings.mode,
     playerState: "waiting",
@@ -8129,8 +8144,12 @@ const chrome = (() => {
     return { aid, bvid, videoKey: bvid ? bvid.toLowerCase() : `av${aid}` };
   }
 
-  function isDashPlayinfo(playinfo) {
-    return Boolean((playinfo?.data || playinfo)?.dash);
+  function isDashPlayinfo(playinfo, identity) {
+    const dash = (playinfo?.data || playinfo)?.dash;
+    if (!dash || (playinfo.code != null && Number(playinfo.code) !== 0)) return false;
+    // A broken response must not advance the request sequence for this part.
+    const full = settings.takeover !== "compat" && !identity?.epId;
+    return playerFactory.hasPlayableTracks?.(dash, full) !== false;
   }
 
   const PLAYURL_PATTERN = /\/x\/player\/(?:wbi\/)?playurl/i;
@@ -8159,6 +8178,7 @@ const chrome = (() => {
 
   const routePlayinfo = new Map();
   const routeCids = new Map();
+  let requestSequence = 0;
   const bootRouteKey = routeIdentity()?.key || "";
 
   // Every file a playinfo names, with the time its signed address expires (seconds since the
@@ -8179,14 +8199,16 @@ const chrome = (() => {
     return playinfoAddresses(playinfo).some((item) => item.deadline > 0 && item.deadline < (known.get(item.key) || 0));
   }
 
-  function cachePlayinfo(identity, playinfo, cid = 0) {
-    if (!identity || !isDashPlayinfo(playinfo)) return false;
-    // A late answer must not replace addresses that are good for longer: the cached playinfo
-    // is what the next takeover of this video starts from.
+  function cachePlayinfo(identity, playinfo, cid = 0, requestId = 0) {
+    if (!identity || !isDashPlayinfo(playinfo, identity)) return false;
+    // A late 4K answer can drop HDR even when both sets of addresses expire at the same
+    // second (#80). Compare with the last answer accepted for this part: a newer request
+    // that failed or is still in flight must not rule out a good answer.
     const cached = routePlayinfo.get(identity.key);
-    if (cached && cached !== playinfo && namesOlderAddresses(playinfo, cached)) return true;
+    if (cached && requestId < cached.requestId) return false;
+    if (cached && cached.playinfo !== playinfo && namesOlderAddresses(playinfo, cached.playinfo)) return false;
     routePlayinfo.delete(identity.key);
-    routePlayinfo.set(identity.key, playinfo);
+    routePlayinfo.set(identity.key, { playinfo, requestId });
     if (Number(cid) > 0) routeCids.set(identity.key, Number(cid));
     // An interactive video's player asks for the next branches ahead of time, several at once.
     while (routePlayinfo.size > 16) {
@@ -8198,8 +8220,8 @@ const chrome = (() => {
   }
 
   function currentPlayinfo(identity) {
-    const cached = routePlayinfo.get(identity?.key);
-    if (isDashPlayinfo(cached)) return cached;
+    const cached = routePlayinfo.get(identity?.key)?.playinfo;
+    if (isDashPlayinfo(cached, identity)) return cached;
     if (identity?.epId) {
       const embedded = normalizePlayinfo(root.__playinfo__);
       const playinfo = embedded?.episode === identity.epId ? embedded : null;
@@ -8208,11 +8230,10 @@ const chrome = (() => {
     }
     try {
       const initialIdentity = stateIdentity(root.__INITIAL_STATE__);
-      if (identity?.key === bootRouteKey && initialIdentity?.videoKey === identity?.videoKey && isDashPlayinfo(root.__playinfo__)) {
+      if (identity?.key === bootRouteKey && initialIdentity?.videoKey === identity?.videoKey && root.__playinfo__) {
         const initialCid = Number(root.__INITIAL_STATE__?.videoData?.pages?.[identity.part - 1]?.cid
           || root.__INITIAL_STATE__?.videoData?.cid) || 0;
-        cachePlayinfo(identity, root.__playinfo__, initialCid);
-        return root.__playinfo__;
+        if (cachePlayinfo(identity, root.__playinfo__, initialCid)) return root.__playinfo__;
       }
     } catch (_error) {}
     if (identity?.key !== bootRouteKey) return null;
@@ -8273,24 +8294,23 @@ const chrome = (() => {
     return { routeKey, videoKey, cid };
   }
 
-  function observePlayinfo(url, payload, requestContext = null) {
+  function observePlayinfo(url, payload, requestContext, requestId) {
     if (!isPlayurl(url)) return;
     payload = normalizePlayinfo(payload);
-    if (!isDashPlayinfo(payload)) return;
+    if (!payload) return;
     const context = requestContext || capturePlayinfoRequest(url);
     const identity = routeIdentity();
     if (!context || !identity || context.videoKey !== identity.videoKey) return;
     // A branch the interactive player fetched ahead of time: kept for when it plays.
     if (context.routeKey !== identity.key && interactiveFirstCid(identity.videoKey, identity.part)) {
-      cachePlayinfo({ key: context.routeKey }, payload, context.cid);
+      cachePlayinfo({ key: context.routeKey }, payload, context.cid, requestId);
       return;
     }
     if (context.routeKey !== identity.key) return;
     // The episode ID in the route already tells episodes apart, so no CID check is needed.
     if (identity.epId) {
       if (unsupportedEpisode(payload)) return;
-      cachePlayinfo(identity, payload, payload.arc?.cid);
-      usePlayinfo(identity, payload);
+      if (cachePlayinfo(identity, payload, payload.arc?.cid, requestId)) usePlayinfo(identity, payload);
       return;
     }
     const cid = Number(context.cid) || 0;
@@ -8300,9 +8320,7 @@ const chrome = (() => {
     // The first response for a new route is allowed to establish its CID only
     // because its route identity was captured when the request was started.
     if (!cid || (expectedCid && cid !== expectedCid)) return;
-    if (!expectedCid) routeCids.set(identity.key, cid);
-    cachePlayinfo(identity, payload, cid);
-    usePlayinfo(identity, payload);
+    if (cachePlayinfo(identity, payload, cid, requestId)) usePlayinfo(identity, payload);
   }
 
   function usePlayinfo(identity, payload) {
@@ -8326,9 +8344,9 @@ const chrome = (() => {
     }
   }
 
-  function observeFetchResponse(url, response, requestContext) {
-    if (!isPlayurl(url)) return;
-    response.clone().json().then((payload) => observePlayinfo(url, payload, requestContext)).catch(() => {});
+  function observeFetchResponse(url, response, requestContext, requestId) {
+    if (!isPlayurl(url) || !response.ok) return;
+    response.clone().json().then((payload) => observePlayinfo(url, payload, requestContext, requestId)).catch(() => {});
   }
 
   // Requests for this video's own files that reach the network while the takeover plays
@@ -8348,8 +8366,9 @@ const chrome = (() => {
     const url = typeof args[0] === "string" || args[0] instanceof URL ? String(args[0]) : String(args[0]?.url || "");
     countNativeMedia(url);
     const requestContext = capturePlayinfoRequest(url, args[1]?.body);
+    const requestId = ++requestSequence;
     const pending = nativeFetch(...args);
-    pending.then((response) => observeFetchResponse(response.url || url, response, requestContext)).catch(() => {});
+    pending.then((response) => observeFetchResponse(response.url || url, response, requestContext, requestId)).catch(() => {});
     return pending;
   };
 
@@ -8370,10 +8389,12 @@ const chrome = (() => {
       countNativeMedia(url);
       if (isPlayurl(url)) {
         const requestContext = xhrContexts.get(this) || capturePlayinfoRequest(url, args[0]);
+        const requestId = ++requestSequence;
         this.addEventListener("load", () => {
           try {
+            if (this.status < 200 || this.status >= 300) return;
             const payload = this.responseType === "json" ? this.response : JSON.parse(this.responseText);
-            observePlayinfo(this.responseURL || url, payload, requestContext);
+            observePlayinfo(this.responseURL || url, payload, requestContext, requestId);
           } catch (_error) {}
         }, { once: true });
       }
@@ -8417,7 +8438,7 @@ const chrome = (() => {
     try {
       const playinfo = await fetchRoutePlayinfo(identity, controller.signal, true);
       if (stale()) return;
-      await current.updatePlayinfo?.(playinfo);
+      if (playinfo) await current.updatePlayinfo?.(playinfo);
       if (stale()) return;
       // The same deadline again would otherwise be asked for every 45 seconds.
       state.failures = (current.urlDeadlineSeconds() || 0) > deadline ? 0 : state.failures + 1;
@@ -8460,20 +8481,22 @@ const chrome = (() => {
     const playQuery = canonicalBvid
       ? `bvid=${encodeURIComponent(canonicalBvid)}`
       : `avid=${encodeURIComponent(canonicalAid)}`;
+    const requestId = ++requestSequence;
     const playResponse = await nativeFetch(`${BILIBILI_API_ORIGIN}/x/player/playurl?${playQuery}&cid=${cid}&qn=127&fnval=4048&fnver=0&fourk=1`, {
       credentials: "include",
       signal
     });
     if (!playResponse.ok) throw new Error(`读取播放清单失败（HTTP ${playResponse.status}）`);
     const playinfo = await playResponse.json();
-    if (Number(playinfo?.code) !== 0 || !isDashPlayinfo(playinfo)) throw new Error(playinfo?.message || "新视频没有 DASH 播放清单");
+    if (Number(playinfo?.code) !== 0 || !isDashPlayinfo(playinfo, identity)) throw new Error(playinfo?.message || "新视频没有 DASH 播放清单");
     if (signal?.aborted) throw signal.reason || new DOMException("播放清单请求已取消", "AbortError");
-    cachePlayinfo(identity, playinfo, cid);
+    if (!cachePlayinfo(identity, playinfo, cid, requestId)) return null;
     if (!refresh) remember("playinfo fetched", "", "debug");
     return playinfo;
   }
 
   async function fetchEpisodePlayinfo(identity, signal, refresh) {
+    const requestId = ++requestSequence;
     const response = await nativeFetch(`${BILIBILI_API_ORIGIN}/pgc/player/web/v2/playurl?ep_id=${identity.epId}&qn=127&fnval=4048&fnver=0&fourk=1`, {
       credentials: "include",
       signal
@@ -8484,8 +8507,8 @@ const chrome = (() => {
     if (Number(payload?.code) !== 0 || !playinfo?.data) throw new Error(payload?.message || "读取播放清单失败");
     if (signal?.aborted) throw signal.reason || new DOMException("播放清单请求已取消", "AbortError");
     if (unsupportedEpisode(playinfo)) return playinfo;
-    if (!isDashPlayinfo(playinfo)) throw new Error("这一集没有 DASH 播放清单");
-    cachePlayinfo(identity, playinfo);
+    if (!isDashPlayinfo(playinfo, identity)) throw new Error("这一集没有 DASH 播放清单");
+    if (!cachePlayinfo(identity, playinfo, 0, requestId)) return null;
     if (!refresh) remember("playinfo fetched", "", "debug");
     return playinfo;
   }
@@ -9472,7 +9495,7 @@ const chrome = (() => {
         if (startingRoute === route) startingRoute = "";
         if (routeRequestController === controller) routeRequestController = null;
       }
-      if (generation !== routeGeneration || routeIdentity()?.key !== route) return;
+      if (!playinfo || generation !== routeGeneration || routeIdentity()?.key !== route) return;
     }
     const unsupported = identity.epId ? unsupportedEpisode(playinfo) : "";
     if (unsupported) {
@@ -9770,7 +9793,7 @@ const chrome = (() => {
           bans: bans.map((ban) => ({ ...ban }))
         }, null, 1);
       },
-      version: "2026.12.7.1"
+      version: "2026.12.27.1"
     })
   });
   publish();
@@ -10031,7 +10054,7 @@ const chrome = (() => {
 
   // ---- stats for the settings panel ----
   const stats = {
-    version: "2026.12.7.1",
+    version: "2026.12.27.1",
     architecture: "live-segment-ripper",
     mode: "live",
     quality: "直播",
@@ -10527,7 +10550,7 @@ const chrome = (() => {
       },
       getStats,
       getEvents: () => events.map((event) => ({ ...event })),
-      version: "2026.12.7.1"
+      version: "2026.12.27.1"
     })
   });
   publish();
@@ -10585,7 +10608,7 @@ const chrome = (() => {
 
   // ---- stats for the settings panel, in the live module's shape ----
   const stats = {
-    version: "2026.12.7.1",
+    version: "2026.12.27.1",
     architecture: "replay-segment-ripper",
     mode: "live",
     playerState: "waiting",
@@ -11206,7 +11229,7 @@ const chrome = (() => {
       }),
       getStats,
       getEvents: () => events.map((event) => ({ ...event })),
-      version: "2026.12.7.1"
+      version: "2026.12.27.1"
     })
   });
   publish();
