@@ -29,7 +29,7 @@
   };
   root.__BILI_NATIVE_MSE_PLAYER_FACTORY__ = {
     createNativePlayer(options) {
-      const record = { route: location.pathname, deadline: realNow() / 1000 + 7200, updates: [], destroyed: false };
+      const record = { route: location.pathname, marker: options.playinfo.data.marker, deadline: realNow() / 1000 + 7200, updates: [], destroyed: false };
       players.push(record);
       return {
         applySettings() {},
@@ -44,6 +44,19 @@
       };
     }
   };
+  // The page can ask for the same part through both XHR and fetch. Let the test choose
+  // when an XHR answers, independently of when it was opened or sent.
+  root.XMLHttpRequest = class extends EventTarget {
+    open() {}
+    send() {}
+    answer(data) {
+      this.responseText = JSON.stringify({ code: 0, data });
+      this.dispatchEvent(new Event("load"));
+    }
+  };
+  const track = (id) => ({ id, baseUrl: `https://test.bilivideo.com/${id}.m4s?deadline=2000000000` });
+  const sdr = { marker: "4K", dash: { video: [track(120)] } };
+  const hdr = { marker: "HDR", dash: { video: [track(120), track(125)] } };
   root.fetch = function fakeFetch(input, init = {}) {
     const url = new URL(String(input), location.href);
     const request = { path: url.pathname, bvid: url.searchParams.get("bvid") || "", mode: apiMode, aborted: false };
@@ -52,6 +65,7 @@
     const json = (data) => new Response(JSON.stringify({ code: 0, data }), { status: 200, headers: { "content-type": "application/json" } });
     const cid = request.bvid === NEXT ? 202 : 101;
     if (url.pathname === "/x/web-interface/view") return Promise.resolve(json({ aid: cid, bvid: request.bvid, cid, pages: [{ cid }] }));
+    if (url.pathname === "/x/player/wbi/playurl") return Promise.resolve(json(hdr));
     if (url.pathname !== "/x/player/playurl") return Promise.reject(new Error(`unexpected request: ${url}`));
     const answer = () => json({ dash: { duration: 100, video: [], audio: [] }, marker: `fresh-${requests.length}`, deadline: Date.now() / 1000 + 7200 });
     const canceled = () => new Promise((_resolve, reject) => {
@@ -128,6 +142,32 @@
     steps.requestEndedWithItsVideo = late?.aborted === true;
     steps.oldPlayerLeftAlone = first.updates.length === 1;
     steps.nextVideoUntouched = players.length === 2 && players[1].updates.length === 0;
+
+    // #80: the older 4K answer arrives after HDR. The shared address expires at the
+    // same second in both answers. Neither the player nor the next takeover should lose HDR.
+    const url = `https://api.bilibili.com/x/player/wbi/playurl?bvid=${NEXT}&cid=202`;
+    const old = new XMLHttpRequest();
+    old.open("GET", url);
+    old.send();
+    const later = new XMLHttpRequest();
+    later.open("GET", url);
+    await root.fetch(url);
+    await until(() => players[1].updates.includes("HDR"), 2000);
+    old.answer(sdr);
+    steps.keptHdr = players[1].updates.join() === "HDR";
+    root.__biliThreadRipperDebug.restart();
+    await until(() => players.length === 3, 3000);
+    steps.cachedHdr = players[2]?.marker === "HDR";
+
+    // This 4K request was opened before the HDR request but sent after it. A failed request
+    // after that must not prevent a valid switch back to 4K.
+    later.send();
+    const failed = new XMLHttpRequest();
+    failed.open("GET", url);
+    failed.send();
+    failed.answer(null);
+    later.answer(sdr);
+    steps.allowedNew4k = players[2]?.updates.join() === "4K";
 
     output.requests = requests.map((item) => `${item.path.split("/").at(-1)} ${item.bvid} ${item.mode}${item.aborted ? " aborted" : ""}`);
     output.page = pageEvents().map((event) => event.what);

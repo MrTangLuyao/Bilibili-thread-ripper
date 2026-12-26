@@ -579,6 +579,7 @@
 
   const routePlayinfo = new Map();
   const routeCids = new Map();
+  let requestSequence = 0;
   const bootRouteKey = routeIdentity()?.key || "";
 
   // Every file a playinfo names, with the time its signed address expires (seconds since the
@@ -599,14 +600,16 @@
     return playinfoAddresses(playinfo).some((item) => item.deadline > 0 && item.deadline < (known.get(item.key) || 0));
   }
 
-  function cachePlayinfo(identity, playinfo, cid = 0) {
+  function cachePlayinfo(identity, playinfo, cid = 0, requestId = 0) {
     if (!identity || !isDashPlayinfo(playinfo)) return false;
-    // A late answer must not replace addresses that are good for longer: the cached playinfo
-    // is what the next takeover of this video starts from.
+    // A late 4K answer can drop HDR even when both sets of addresses expire at the same
+    // second (#80). Compare with the last answer accepted for this part: a newer request
+    // that failed or is still in flight must not rule out a good answer.
     const cached = routePlayinfo.get(identity.key);
-    if (cached && cached !== playinfo && namesOlderAddresses(playinfo, cached)) return true;
+    if (cached && requestId < cached.requestId) return false;
+    if (cached && cached.playinfo !== playinfo && namesOlderAddresses(playinfo, cached.playinfo)) return false;
     routePlayinfo.delete(identity.key);
-    routePlayinfo.set(identity.key, playinfo);
+    routePlayinfo.set(identity.key, { playinfo, requestId });
     if (Number(cid) > 0) routeCids.set(identity.key, Number(cid));
     // An interactive video's player asks for the next branches ahead of time, several at once.
     while (routePlayinfo.size > 16) {
@@ -618,7 +621,7 @@
   }
 
   function currentPlayinfo(identity) {
-    const cached = routePlayinfo.get(identity?.key);
+    const cached = routePlayinfo.get(identity?.key)?.playinfo;
     if (isDashPlayinfo(cached)) return cached;
     if (identity?.epId) {
       const embedded = normalizePlayinfo(root.__playinfo__);
@@ -693,7 +696,7 @@
     return { routeKey, videoKey, cid };
   }
 
-  function observePlayinfo(url, payload, requestContext = null) {
+  function observePlayinfo(url, payload, requestContext, requestId) {
     if (!isPlayurl(url)) return;
     payload = normalizePlayinfo(payload);
     if (!isDashPlayinfo(payload)) return;
@@ -702,15 +705,14 @@
     if (!context || !identity || context.videoKey !== identity.videoKey) return;
     // A branch the interactive player fetched ahead of time: kept for when it plays.
     if (context.routeKey !== identity.key && interactiveFirstCid(identity.videoKey, identity.part)) {
-      cachePlayinfo({ key: context.routeKey }, payload, context.cid);
+      cachePlayinfo({ key: context.routeKey }, payload, context.cid, requestId);
       return;
     }
     if (context.routeKey !== identity.key) return;
     // The episode ID in the route already tells episodes apart, so no CID check is needed.
     if (identity.epId) {
       if (unsupportedEpisode(payload)) return;
-      cachePlayinfo(identity, payload, payload.arc?.cid);
-      usePlayinfo(identity, payload);
+      if (cachePlayinfo(identity, payload, payload.arc?.cid, requestId)) usePlayinfo(identity, payload);
       return;
     }
     const cid = Number(context.cid) || 0;
@@ -720,9 +722,7 @@
     // The first response for a new route is allowed to establish its CID only
     // because its route identity was captured when the request was started.
     if (!cid || (expectedCid && cid !== expectedCid)) return;
-    if (!expectedCid) routeCids.set(identity.key, cid);
-    cachePlayinfo(identity, payload, cid);
-    usePlayinfo(identity, payload);
+    if (cachePlayinfo(identity, payload, cid, requestId)) usePlayinfo(identity, payload);
   }
 
   function usePlayinfo(identity, payload) {
@@ -746,9 +746,9 @@
     }
   }
 
-  function observeFetchResponse(url, response, requestContext) {
+  function observeFetchResponse(url, response, requestContext, requestId) {
     if (!isPlayurl(url)) return;
-    response.clone().json().then((payload) => observePlayinfo(url, payload, requestContext)).catch(() => {});
+    response.clone().json().then((payload) => observePlayinfo(url, payload, requestContext, requestId)).catch(() => {});
   }
 
   // Requests for this video's own files that reach the network while the takeover plays
@@ -768,8 +768,9 @@
     const url = typeof args[0] === "string" || args[0] instanceof URL ? String(args[0]) : String(args[0]?.url || "");
     countNativeMedia(url);
     const requestContext = capturePlayinfoRequest(url, args[1]?.body);
+    const requestId = ++requestSequence;
     const pending = nativeFetch(...args);
-    pending.then((response) => observeFetchResponse(response.url || url, response, requestContext)).catch(() => {});
+    pending.then((response) => observeFetchResponse(response.url || url, response, requestContext, requestId)).catch(() => {});
     return pending;
   };
 
@@ -790,10 +791,11 @@
       countNativeMedia(url);
       if (isPlayurl(url)) {
         const requestContext = xhrContexts.get(this) || capturePlayinfoRequest(url, args[0]);
+        const requestId = ++requestSequence;
         this.addEventListener("load", () => {
           try {
             const payload = this.responseType === "json" ? this.response : JSON.parse(this.responseText);
-            observePlayinfo(this.responseURL || url, payload, requestContext);
+            observePlayinfo(this.responseURL || url, payload, requestContext, requestId);
           } catch (_error) {}
         }, { once: true });
       }
@@ -837,7 +839,7 @@
     try {
       const playinfo = await fetchRoutePlayinfo(identity, controller.signal, true);
       if (stale()) return;
-      await current.updatePlayinfo?.(playinfo);
+      if (playinfo) await current.updatePlayinfo?.(playinfo);
       if (stale()) return;
       // The same deadline again would otherwise be asked for every 45 seconds.
       state.failures = (current.urlDeadlineSeconds() || 0) > deadline ? 0 : state.failures + 1;
@@ -880,6 +882,7 @@
     const playQuery = canonicalBvid
       ? `bvid=${encodeURIComponent(canonicalBvid)}`
       : `avid=${encodeURIComponent(canonicalAid)}`;
+    const requestId = ++requestSequence;
     const playResponse = await nativeFetch(`${BILIBILI_API_ORIGIN}/x/player/playurl?${playQuery}&cid=${cid}&qn=127&fnval=4048&fnver=0&fourk=1`, {
       credentials: "include",
       signal
@@ -888,12 +891,13 @@
     const playinfo = await playResponse.json();
     if (Number(playinfo?.code) !== 0 || !isDashPlayinfo(playinfo)) throw new Error(playinfo?.message || "新视频没有 DASH 播放清单");
     if (signal?.aborted) throw signal.reason || new DOMException("播放清单请求已取消", "AbortError");
-    cachePlayinfo(identity, playinfo, cid);
+    if (!cachePlayinfo(identity, playinfo, cid, requestId)) return null;
     if (!refresh) remember("playinfo fetched", "", "debug");
     return playinfo;
   }
 
   async function fetchEpisodePlayinfo(identity, signal, refresh) {
+    const requestId = ++requestSequence;
     const response = await nativeFetch(`${BILIBILI_API_ORIGIN}/pgc/player/web/v2/playurl?ep_id=${identity.epId}&qn=127&fnval=4048&fnver=0&fourk=1`, {
       credentials: "include",
       signal
@@ -905,7 +909,7 @@
     if (signal?.aborted) throw signal.reason || new DOMException("播放清单请求已取消", "AbortError");
     if (unsupportedEpisode(playinfo)) return playinfo;
     if (!isDashPlayinfo(playinfo)) throw new Error("这一集没有 DASH 播放清单");
-    cachePlayinfo(identity, playinfo);
+    if (!cachePlayinfo(identity, playinfo, 0, requestId)) return null;
     if (!refresh) remember("playinfo fetched", "", "debug");
     return playinfo;
   }
@@ -1892,7 +1896,7 @@
         if (startingRoute === route) startingRoute = "";
         if (routeRequestController === controller) routeRequestController = null;
       }
-      if (generation !== routeGeneration || routeIdentity()?.key !== route) return;
+      if (!playinfo || generation !== routeGeneration || routeIdentity()?.key !== route) return;
     }
     const unsupported = identity.epId ? unsupportedEpisode(playinfo) : "";
     if (unsupported) {
