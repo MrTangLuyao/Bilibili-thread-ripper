@@ -158,6 +158,7 @@ BTR 使用 B 站原生播放器界面，不自己重复造一套播放器。播�
 | [MyTVB-Speed-Boost](https://github.com/nitansde/MyTVB-Speed-Boost) | Android TV | nitansde |
 | [PiliPlus 海外加速版](https://github.com/lemonteaau/PiliPlus) | Android、iOS、Windows、macOS、Linux | lemonteaau |
 | [PiliPlus-BTR](https://github.com/nishuodedui1145-del/PiliPlus) | Android、iOS | nishuodedui1145-del |
+| [bilibili-router-boost](https://github.com/moses4wen/bilibili-router-boost) | OpenWrt / Linux 路由器（全局域网多设备） | moses4wen |
 
 这些项目由社区独立维护，效果不做保证。
 
