@@ -15,19 +15,29 @@
   const realSetTimeout = root.setTimeout.bind(root);
   root.setTimeout = (callback, delay, ...rest) => realSetTimeout(callback, delay === 15000 ? 400 : delay, ...rest);
 
+  // Chromium on Linux may lack the codecs. This test only exercises response ordering.
+  root.MediaSource.isTypeSupported = () => true;
+  const track = (id) => ({
+    id, baseUrl: `https://test.bilivideo.com/${id}.m4s?deadline=2000000000`,
+    codecs: id === 30280 ? "mp4a.40.2" : id === 125 ? "hev1.2.4.L153.90" : "avc1.640028",
+    segment_base: { initialization: "0-99", index_range: "100-199" }
+  });
+  const sdr = { marker: "4K", dash: { video: [track(120)], audio: [track(30280)] } };
+  const hdr = { marker: "HDR", dash: { video: [track(120), track(125)], audio: [track(30280)] } };
   const players = [];
   const requests = [];
   let apiMode = "ok";
 
   history.replaceState(null, "", `/video/${FIRST}`);
   root.__INITIAL_STATE__ = { videoData: { bvid: FIRST, cid: 101 } };
-  root.__playinfo__ = { data: { dash: { duration: 100, video: [], audio: [] }, marker: "embedded" } };
+  root.__playinfo__ = { data: { dash: { duration: 100, ...sdr.dash }, marker: "embedded" } };
   root.__BILI_RANGE_CORE__ = {
     normalizeSettings(value) {
       return { enabled: value?.enabled !== false, mode: value?.mode || "mainland", customHosts: [], concurrency: 32 };
     }
   };
   root.__BILI_NATIVE_MSE_PLAYER_FACTORY__ = {
+    hasPlayableTracks: root.__BILI_NATIVE_MSE_PLAYER_FACTORY__.hasPlayableTracks,
     createNativePlayer(options) {
       const record = { route: location.pathname, marker: options.playinfo.data.marker, deadline: realNow() / 1000 + 7200, updates: [], destroyed: false };
       players.push(record);
@@ -49,14 +59,12 @@
   root.XMLHttpRequest = class extends EventTarget {
     open() {}
     send() {}
-    answer(data) {
-      this.responseText = JSON.stringify({ code: 0, data });
+    answer(data, code = 0, status = 200) {
+      this.status = status;
+      this.responseText = JSON.stringify({ code, data });
       this.dispatchEvent(new Event("load"));
     }
   };
-  const track = (id) => ({ id, baseUrl: `https://test.bilivideo.com/${id}.m4s?deadline=2000000000` });
-  const sdr = { marker: "4K", dash: { video: [track(120)] } };
-  const hdr = { marker: "HDR", dash: { video: [track(120), track(125)] } };
   root.fetch = function fakeFetch(input, init = {}) {
     const url = new URL(String(input), location.href);
     const request = { path: url.pathname, bvid: url.searchParams.get("bvid") || "", mode: apiMode, aborted: false };
@@ -67,7 +75,7 @@
     if (url.pathname === "/x/web-interface/view") return Promise.resolve(json({ aid: cid, bvid: request.bvid, cid, pages: [{ cid }] }));
     if (url.pathname === "/x/player/wbi/playurl") return Promise.resolve(json(hdr));
     if (url.pathname !== "/x/player/playurl") return Promise.reject(new Error(`unexpected request: ${url}`));
-    const answer = () => json({ dash: { duration: 100, video: [], audio: [] }, marker: `fresh-${requests.length}`, deadline: Date.now() / 1000 + 7200 });
+    const answer = () => json({ dash: { duration: 100, ...sdr.dash }, marker: `fresh-${requests.length}`, deadline: Date.now() / 1000 + 7200 });
     const canceled = () => new Promise((_resolve, reject) => {
       init.signal?.addEventListener("abort", () => reject(init.signal.reason || new DOMException("aborted", "AbortError")), { once: true });
     });
@@ -166,8 +174,23 @@
     failed.open("GET", url);
     failed.send();
     failed.answer(null);
+    // An error or a partial manifest must not displace HDR or block the valid 4K answer.
+    for (const [data, code, status] of [
+      [hdr, -1], [hdr, 0, 500],
+      [{ marker: "no audio", dash: { video: [track(120)] } }],
+      [{ marker: "no video", dash: { audio: [track(30280)] } }]
+    ]) {
+      const invalid = new XMLHttpRequest();
+      invalid.open("GET", url);
+      invalid.send();
+      invalid.answer(data, code, status);
+    }
+    steps.ignoredBroken = players[2].updates.length === 0;
+    root.__biliThreadRipperDebug.restart();
+    await until(() => players.length === 4, 3000);
+    steps.cachedAfterBroken = players[3]?.marker === "HDR";
     later.answer(sdr);
-    steps.allowedNew4k = players[2]?.updates.join() === "4K";
+    steps.allowedNew4k = players[3]?.updates.join() === "4K";
 
     output.requests = requests.map((item) => `${item.path.split("/").at(-1)} ${item.bvid} ${item.mode}${item.aborted ? " aborted" : ""}`);
     output.page = pageEvents().map((event) => event.what);

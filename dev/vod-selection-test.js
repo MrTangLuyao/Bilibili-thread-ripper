@@ -7,15 +7,33 @@ function load(unsupportedCodecs=[]){
   const context=vm.createContext({URL,console,document:undefined,performance});
   context.globalThis=context;
   context.MediaSource={isTypeSupported:(mime)=>!unsupportedCodecs.some(codec=>mime.includes(codec))};
-  context.__BILI_RANGE_CORE__={parseByteRange:()=>null,normalizeSettings:(x)=>x};
+  vm.runInContext(fs.readFileSync(path.join(SOURCE,"range-core.js"),"utf8"),context,{filename:"range-core.js"});
   context.__BILI_SIDX__={};
   context.__BILI_CDN_RESOLVER_FACTORY__={};
   context.__BILI_IDM_DOWNLOADER_FACTORY__={};
   vm.runInContext(fs.readFileSync(path.join(SOURCE,"native-mse-player.js"),"utf8"),context,{filename:"native-mse-player.js"});
   return context.__BILI_NATIVE_MSE_PLAYER_FACTORY__;
 }
-const video=(id,codecs,height,bandwidth=1e6)=>({id,codecs,height,width:Math.round(height*16/9),bandwidth,mimeType:"video/mp4",baseUrl:`https://upos-sz-mirrorali.bilivideo.com/${id}.m4s`});
-const audio=(id,codecs,bandwidth)=>({id,codecs,bandwidth,mimeType:"audio/mp4",baseUrl:`https://upos-sz-mirrorali.bilivideo.com/a${id}.m4s`});
+const segment_base={initialization:"0-99",index_range:"100-199"};
+const video=(id,codecs,height,bandwidth=1e6)=>({id,segment_base,codecs,height,width:Math.round(height*16/9),bandwidth,mimeType:"video/mp4",baseUrl:`https://upos-sz-mirrorali.bilivideo.com/${id}.m4s`});
+const audio=(id,codecs,bandwidth)=>({id,segment_base,codecs,bandwidth,mimeType:"audio/mp4",baseUrl:`https://upos-sz-mirrorali.bilivideo.com/a${id}.m4s`});
+
+test("reject incomplete manifests before they supersede a playable answer",()=>{
+  const {hasPlayableTracks,selectRepresentations}=load(["hev1","ec-3"]);
+  const v=video(120,"avc1.640028",2160),a=audio(30280,"mp4a.40.2",128000);
+  const valid={video:[v],audio:[a]};
+  const broken={...v,id:125,baseUrl:""};
+  for(const dash of [{},{video:[],audio:[a]},{video:[v]}, {...valid,audio:{}},
+    {...valid,video:[null,broken]}, {...valid,video:[{...v,codecs:""}]}, {...valid,video:[{...v,segment_base:{}}]},
+    {...valid,video:[video(125,"hev1",2160)]}, {...valid,audio:[audio(30250,"ec-3",640000)]}]){
+    assert.equal(hasPlayableTracks(dash),false);
+  }
+  assert.equal(hasPlayableTracks({...valid,video:[{...broken,backup_url:[v.baseUrl]}]}),true);
+  assert.equal(hasPlayableTracks({video:[v],dolby:{audio:[a]}}),true);
+  assert.equal(hasPlayableTracks({video:[v],flac:{audio:a}}),true);
+  assert.equal(hasPlayableTracks({...valid,video:[video(125,"hev1",2160)]},false),true);
+  assert.equal(selectRepresentations({dash:{video:[broken,v],audio:[a]}},125).preferred.id,120);
+});
 
 test("a Dolby/Hi-Res source with empty dash.audio picks its flac or dolby track",()=>{
   const factory=load(["ec-3"]);

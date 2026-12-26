@@ -13,7 +13,7 @@
   const playinfo = (quality) => ({ data: { quality, dash: { duration: 10, video: [
     representation(80, "avc1.640032", 3000000), representation(80, "hev1.1.6.L120.90", 2000000), representation(80, "av01.0.08M.08", 1500000),
     representation(64, "avc1.640028", 1500000), representation(64, "hev1.1.6.L120.90", 1000000)
-  ], audio: [{ id: 30280, codecs: "mp4a.40.2", bandwidth: 200000, mimeType: "audio/mp4", baseUrl: "https://upos-sz-mirrorali.bilivideo.com/upgcxcode/a.m4s" }] } } });
+  ], audio: [{ id: 30280, codecs: "mp4a.40.2", bandwidth: 200000, mimeType: "audio/mp4", segment_base: { initialization: "0-99", index_range: "100-199" }, baseUrl: "https://upos-sz-mirrorali.bilivideo.com/upgcxcode/a.m4s" }] } } });
   const picked = (quality, codec) => ({ av01: "av1", hev1: "hevc", avc1: "avc" })[String(select(playinfo(quality), quality, codec).preferred.codecs).slice(0, 4)];
   const selection = {
     defaultOrder: picked(80, "") === "av1" && picked(64, "") === "hevc",

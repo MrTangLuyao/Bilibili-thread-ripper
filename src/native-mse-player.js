@@ -115,9 +115,24 @@
     return fps >= 50 ? `${label} ${Math.round(fps)}帧` : label;
   }
 
-  function supported(representation, kind) {
-    try { return MediaSource.isTypeSupported(mimeFor(representation, kind)); }
-    catch (_error) { return false; }
+  function supported(representation, kind, full = true) {
+    const backup = representation?.backupUrl || representation?.backup_url || representation?.backup_url_list;
+    if (!core.isBilibiliMediaUrl(representationUrl(representation))
+      && !(Array.isArray(backup) && backup.some(core.isBilibiliMediaUrl))) return false;
+    // In compatibility mode Bilibili handles decoding and segment indexing.
+    if (!full) return true;
+    try {
+      const mime = mimeFor(representation, kind);
+      return mime.startsWith(kind + "/") && /codecs\s*=\s*[^;\s]+/i.test(mime)
+        && MediaSource.isTypeSupported(mime) && Boolean(segmentBase(representation));
+    } catch (_error) { return false; }
+  }
+
+  function hasPlayableTracks(dash, full = true) {
+    if (!Array.isArray(dash.video) || (dash.audio != null && !Array.isArray(dash.audio))) return false;
+    const audio = [].concat(dash.audio || [], dash.dolby?.audio || [], dash.flac?.audio || []);
+    return dash.video.some((item) => supported(item, "video", full))
+      && audio.some((item) => supported(item, "audio", full));
   }
 
   // The height of each quality, for a quality this browser cannot play in the codecs given.
@@ -191,8 +206,7 @@
     const base = representation?.segment_base || representation?.segmentBase || representation?.SegmentBase || {};
     const init = core.parseByteRange(base.initialization || base.Initialization || base.initialization_range);
     const index = core.parseByteRange(base.index_range || base.indexRange || base.IndexRange);
-    if (!init || !index) throw new Error("播放清单缺少初始化或 SIDX 字节范围");
-    return { init, index };
+    return init && index ? { init, index } : null;
   }
 
   function waitEvent(target, successName, errorName = "error", signal = null) {
@@ -715,6 +729,7 @@
       note(header ? "headers kept" : "headers requested", kind);
       if (!header) {
         const ranges = segmentBase(representation);
+        if (!ranges) throw new Error("播放清单缺少初始化或 SIDX 字节范围");
         const [initialization, indexBytes] = await Promise.all([
           downloader.downloadRange(ranges.init, resolver, { signal, parallel: false, kind: "meta" }),
           downloader.downloadRange(ranges.index, resolver, { signal, parallel: false, kind: "meta" })
@@ -1988,5 +2003,5 @@
   installNativeErrorGuard();
   installMediaSourceWatch();
   installCodecFailureGuard();
-  root.__BILI_NATIVE_MSE_PLAYER_FACTORY__ = Object.freeze({ createNativePlayer, playbackDeadlineAt, qualityLabel, selectRepresentations });
+  root.__BILI_NATIVE_MSE_PLAYER_FACTORY__ = Object.freeze({ createNativePlayer, playbackDeadlineAt, qualityLabel, selectRepresentations, hasPlayableTracks });
 })(globalThis);

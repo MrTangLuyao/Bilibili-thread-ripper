@@ -549,8 +549,12 @@
     return { aid, bvid, videoKey: bvid ? bvid.toLowerCase() : `av${aid}` };
   }
 
-  function isDashPlayinfo(playinfo) {
-    return Boolean((playinfo?.data || playinfo)?.dash);
+  function isDashPlayinfo(playinfo, identity) {
+    const dash = (playinfo?.data || playinfo)?.dash;
+    if (!dash || (playinfo.code != null && Number(playinfo.code) !== 0)) return false;
+    // A broken response must not advance the request sequence for this part.
+    const full = settings.takeover !== "compat" && !identity?.epId;
+    return playerFactory.hasPlayableTracks?.(dash, full) !== false;
   }
 
   const PLAYURL_PATTERN = /\/x\/player\/(?:wbi\/)?playurl/i;
@@ -601,7 +605,7 @@
   }
 
   function cachePlayinfo(identity, playinfo, cid = 0, requestId = 0) {
-    if (!identity || !isDashPlayinfo(playinfo)) return false;
+    if (!identity || !isDashPlayinfo(playinfo, identity)) return false;
     // A late 4K answer can drop HDR even when both sets of addresses expire at the same
     // second (#80). Compare with the last answer accepted for this part: a newer request
     // that failed or is still in flight must not rule out a good answer.
@@ -622,7 +626,7 @@
 
   function currentPlayinfo(identity) {
     const cached = routePlayinfo.get(identity?.key)?.playinfo;
-    if (isDashPlayinfo(cached)) return cached;
+    if (isDashPlayinfo(cached, identity)) return cached;
     if (identity?.epId) {
       const embedded = normalizePlayinfo(root.__playinfo__);
       const playinfo = embedded?.episode === identity.epId ? embedded : null;
@@ -631,11 +635,10 @@
     }
     try {
       const initialIdentity = stateIdentity(root.__INITIAL_STATE__);
-      if (identity?.key === bootRouteKey && initialIdentity?.videoKey === identity?.videoKey && isDashPlayinfo(root.__playinfo__)) {
+      if (identity?.key === bootRouteKey && initialIdentity?.videoKey === identity?.videoKey && root.__playinfo__) {
         const initialCid = Number(root.__INITIAL_STATE__?.videoData?.pages?.[identity.part - 1]?.cid
           || root.__INITIAL_STATE__?.videoData?.cid) || 0;
-        cachePlayinfo(identity, root.__playinfo__, initialCid);
-        return root.__playinfo__;
+        if (cachePlayinfo(identity, root.__playinfo__, initialCid)) return root.__playinfo__;
       }
     } catch (_error) {}
     if (identity?.key !== bootRouteKey) return null;
@@ -699,7 +702,7 @@
   function observePlayinfo(url, payload, requestContext, requestId) {
     if (!isPlayurl(url)) return;
     payload = normalizePlayinfo(payload);
-    if (!isDashPlayinfo(payload)) return;
+    if (!payload) return;
     const context = requestContext || capturePlayinfoRequest(url);
     const identity = routeIdentity();
     if (!context || !identity || context.videoKey !== identity.videoKey) return;
@@ -747,7 +750,7 @@
   }
 
   function observeFetchResponse(url, response, requestContext, requestId) {
-    if (!isPlayurl(url)) return;
+    if (!isPlayurl(url) || !response.ok) return;
     response.clone().json().then((payload) => observePlayinfo(url, payload, requestContext, requestId)).catch(() => {});
   }
 
@@ -794,6 +797,7 @@
         const requestId = ++requestSequence;
         this.addEventListener("load", () => {
           try {
+            if (this.status < 200 || this.status >= 300) return;
             const payload = this.responseType === "json" ? this.response : JSON.parse(this.responseText);
             observePlayinfo(this.responseURL || url, payload, requestContext, requestId);
           } catch (_error) {}
@@ -889,7 +893,7 @@
     });
     if (!playResponse.ok) throw new Error(`读取播放清单失败（HTTP ${playResponse.status}）`);
     const playinfo = await playResponse.json();
-    if (Number(playinfo?.code) !== 0 || !isDashPlayinfo(playinfo)) throw new Error(playinfo?.message || "新视频没有 DASH 播放清单");
+    if (Number(playinfo?.code) !== 0 || !isDashPlayinfo(playinfo, identity)) throw new Error(playinfo?.message || "新视频没有 DASH 播放清单");
     if (signal?.aborted) throw signal.reason || new DOMException("播放清单请求已取消", "AbortError");
     if (!cachePlayinfo(identity, playinfo, cid, requestId)) return null;
     if (!refresh) remember("playinfo fetched", "", "debug");
@@ -908,7 +912,7 @@
     if (Number(payload?.code) !== 0 || !playinfo?.data) throw new Error(payload?.message || "读取播放清单失败");
     if (signal?.aborted) throw signal.reason || new DOMException("播放清单请求已取消", "AbortError");
     if (unsupportedEpisode(playinfo)) return playinfo;
-    if (!isDashPlayinfo(playinfo)) throw new Error("这一集没有 DASH 播放清单");
+    if (!isDashPlayinfo(playinfo, identity)) throw new Error("这一集没有 DASH 播放清单");
     if (!cachePlayinfo(identity, playinfo, 0, requestId)) return null;
     if (!refresh) remember("playinfo fetched", "", "debug");
     return playinfo;
