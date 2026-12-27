@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili 线程撕裂者 Canary
 // @namespace    https://github.com/MrTangLuyao/Bilibili-thread-ripper
-// @version      2026.12.27.1
+// @version      2026.12.27.2
 // @description  测试版：跟着开发中的最新代码自动更新，可能不稳定。解决海外B站卡顿的最后一个脚本
 // @icon         https://raw.githubusercontent.com/MrTangLuyao/Bilibili-thread-ripper/main/icons/icon-128.png
 // @author       MrTangLuyao
@@ -3142,6 +3142,9 @@ const chrome = (() => {
       for (const track of candidate.tracks) {
         const index = track.startupIndex + 1;
         track.followupScheduled = true;
+        // While the slower track was scheduling its first segment, fillTrack may have
+        // taken over this one. It owns the next segment even during an asynchronous append.
+        if (track.started || track.prefetches.has(index)) continue;
         const segment = track.sidx.segments[index];
         if (segment) track.prefetches.set(index, segmentDownload(candidate, track, segment, index, {
           priority: 70
@@ -4251,7 +4254,7 @@ const chrome = (() => {
       playableQualities: () => selection.videos.map((item) => ({ id: Number(item.id) || 0, bandwidth: Number(item.bandwidth) || 0 })).filter((item) => item.id),
       video,
       getDebug: () => ({
-        version: "2026.12.27.1",
+        version: "2026.12.27.2",
         architecture: "bilibili-native-ui-progressive-mse-0.8-core",
         quality: qualityLabel(presentedVideo()),
         qualityId: Number(presentedVideo()?.id) || 0,
@@ -6169,7 +6172,7 @@ const chrome = (() => {
         <div class="title">
           <div class="name">
             <h1>线程撕裂者</h1>
-            <span class="version">v2026.12.27.1${SCRIPT_CHANNEL === "canary" ? '<b class="canary">Canary</b>' : ""}</span>
+            <span class="version">v2026.12.27.2${SCRIPT_CHANNEL === "canary" ? '<b class="canary">Canary</b>' : ""}</span>
           </div>
           <a id="github-link" class="github-link" href="${PROJECT_URL}" target="_blank" rel="noopener noreferrer" title="在 GitHub 上查看项目" aria-label="在 GitHub 上查看项目">${GITHUB_ICON}</a>
           <button id="theme" class="theme-toggle" type="button" data-value="auto">${THEME_ICONS}</button>
@@ -6566,7 +6569,7 @@ const chrome = (() => {
       timeOrigin: performance.timeOrigin,
       now: performance.now(),
       btr: read("btr", () => ({
-        version: "2026.12.27.1",
+        version: "2026.12.27.2",
         channel: SCRIPT_CHANNEL,
         otherBuild: ["stable", "canary"].includes(otherScript()) ? otherScript() : "",
         scriptManager: document.documentElement?.getAttribute("data-btr-userscript-manager") || "",
@@ -7737,7 +7740,7 @@ const chrome = (() => {
 
   const FULL_ARCHITECTURE = "bilibili-native-ui-progressive-mse-0.8-core";
   const stats = {
-    version: "2026.12.27.1",
+    version: "2026.12.27.2",
     architecture: FULL_ARCHITECTURE,
     mode: settings.mode,
     playerState: "waiting",
@@ -9793,7 +9796,7 @@ const chrome = (() => {
           bans: bans.map((ban) => ({ ...ban }))
         }, null, 1);
       },
-      version: "2026.12.27.1"
+      version: "2026.12.27.2"
     })
   });
   publish();
@@ -10054,7 +10057,7 @@ const chrome = (() => {
 
   // ---- stats for the settings panel ----
   const stats = {
-    version: "2026.12.27.1",
+    version: "2026.12.27.2",
     architecture: "live-segment-ripper",
     mode: "live",
     quality: "直播",
@@ -10550,7 +10553,7 @@ const chrome = (() => {
       },
       getStats,
       getEvents: () => events.map((event) => ({ ...event })),
-      version: "2026.12.27.1"
+      version: "2026.12.27.2"
     })
   });
   publish();
@@ -10608,7 +10611,7 @@ const chrome = (() => {
 
   // ---- stats for the settings panel, in the live module's shape ----
   const stats = {
-    version: "2026.12.27.1",
+    version: "2026.12.27.2",
     architecture: "replay-segment-ripper",
     mode: "live",
     playerState: "waiting",
@@ -11229,7 +11232,7 @@ const chrome = (() => {
       }),
       getStats,
       getEvents: () => events.map((event) => ({ ...event })),
-      version: "2026.12.27.1"
+      version: "2026.12.27.2"
     })
   });
   publish();
