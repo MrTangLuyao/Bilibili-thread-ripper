@@ -105,6 +105,14 @@
       return downloads.size;
     };
     checks.paused = await filled(3);
+    // A timeupdate during a drag still has the old track's next index. The viewer
+    // returns to the start before the seek settles, so neither position needs data.
+    for (const time of [120, 0]) {
+      video.currentTime = time;
+      video.dispatchEvent(new Event("seeking"));
+      video.dispatchEvent(new Event("timeupdate"));
+    }
+    checks.duringDrag = await filled(3);
     await video.play();
     checks.double = await filled(12);
     video.playbackRate = 3;
@@ -116,7 +124,7 @@
     checks.kept = await filled(18);
     settings.adaptiveBuffer = false;
     checks.fixed = await filled(80);
-    checks.pass = checks.paused === 3 && checks.double === 12 && checks.capped === 15
+    checks.pass = checks.paused === 3 && checks.duringDrag === 3 && checks.double === 12 && checks.capped === 15
       && checks.triple === 18 && checks.kept === 18 && checks.fixed === 80;
   }
 

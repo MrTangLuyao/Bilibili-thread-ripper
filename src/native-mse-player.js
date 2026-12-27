@@ -923,6 +923,9 @@
       track.filling = signal;
       try {
         while (sessionIsCurrent(candidate) && !signal.aborted) {
+          // Until the seek settles, the playhead may have moved but nextIndex still
+          // points to the old position. Avoid prefetching there during a drag.
+          if (seekTimer && candidate.playbackActivated && core.normalizeSettings(getSettings()).adaptiveBuffer) break;
           const current = Number(video.currentTime) || candidate.startTime;
           skipBuffered(track);
           if (track.nextIndex >= track.sidx.segments.length) {
