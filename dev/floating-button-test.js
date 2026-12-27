@@ -150,25 +150,44 @@
     at("pointermove", toX + 20, toY + 20);
     at("pointerup", toX + 20, toY + 20);
   };
+  // Wait for two consecutive frames inside the original bounds. A slow frame can
+  // otherwise leave the button mid-transition when a fixed delay expires.
+  const waitForPosition = (matches) => new Promise((resolve) => {
+    let frame, previous = false;
+    const timeout = setTimeout(() => {
+      cancelAnimationFrame(frame);
+      resolve(false);
+    }, 1500);
+    function check() {
+      const box = button()?.getBoundingClientRect();
+      const current = Boolean(box && matches(box));
+      if (previous && current) {
+        clearTimeout(timeout);
+        resolve(true);
+        return;
+      }
+      previous = current;
+      frame = requestAnimationFrame(check);
+    }
+    frame = requestAnimationFrame(check);
+  });
+
   // Well away from both edges: it stays exactly there.
   const middle = Math.round(root.innerWidth / 2);
   drag(middle, 240);
-  await wait(200);
-  const afterFreeDrag = button().getBoundingClientRect();
-  const stayedWhereDropped = Math.abs(afterFreeDrag.left - middle) < 8 && Math.abs(afterFreeDrag.top - 240) < 24;
+  const stayedWhereDropped = await waitForPosition((box) =>
+    Math.abs(box.left - middle) < 8 && Math.abs(box.top - 240) < 24);
   const panelStayedClosed = !panel();
   const savedFreeSpot = Math.abs(Number(globalThis.__btrTestStorage.syncState.floatingButtonLeft) - middle / root.innerWidth) < 0.04
     && Math.abs(Number(globalThis.__btrTestStorage.syncState.floatingButtonTop) - 240 / root.innerHeight) < 0.06;
   // Close to the left edge: it snaps flush to it.
   drag(40, 260);
-  await wait(200);
-  const afterDrag = button().getBoundingClientRect();
-  const snappedLeft = afterDrag.left <= 16 && Math.abs(afterDrag.top - 260) < 24;
+  const snappedLeft = await waitForPosition((box) =>
+    box.left <= 16 && Math.abs(box.top - 260) < 24);
   const savedLeftEdge = Number(globalThis.__btrTestStorage.syncState.floatingButtonLeft) === 0;
   // Close to the right edge: flush to that one.
   drag(root.innerWidth - 70, 300);
-  await wait(200);
-  const snappedRight = button().getBoundingClientRect().right >= root.innerWidth - 20;
+  const snappedRight = await waitForPosition((box) => box.right >= root.innerWidth - 20);
   const savedRightEdge = Number(globalThis.__btrTestStorage.syncState.floatingButtonLeft) === 1;
 
   const result = {
