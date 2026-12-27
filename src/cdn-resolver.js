@@ -134,6 +134,14 @@
   function createBanList(options = {}) {
     const limit = Math.max(1, Math.trunc(Number(options.limit)) || 2);
     const emptyReplies = new Map();
+    // Audio and video share this short rest. A canceled copy is not a failed request:
+    // always keep the node as a fallback, and let any successful transfer clear the rest.
+    const restUntil = new Map();
+    function deferSilent(url, winner) {
+      const node = hostOf(url), now = Date.now();
+      if (!node || node === hostOf(winner) || restUntil.get(node) > now) return;
+      restUntil.set(node, now + 15000);
+    }
     const goodNodes = new Set();
     const goodAddresses = new Set();
     const reported = new Set();
@@ -163,6 +171,8 @@
     }
 
     return Object.freeze({
+      deferSilent,
+      resting: (url, now) => restUntil.size > 0 && restUntil.get(hostOf(url)) > now,
       record(url, receivedBytes, error) {
         if (error?.name === "AbortError" || Number(receivedBytes) > 0) return false;
         const node = hostOf(url);
@@ -175,6 +185,7 @@
       success(url) {
         const node = hostOf(url);
         const address = addressOf(url);
+        restUntil.delete(node);
         if (!node || (goodNodes.has(node) && goodAddresses.has(address))) return;
         goodNodes.add(node);
         goodAddresses.add(address);
@@ -186,6 +197,7 @@
       hosts: () => [...banned].filter((key) => key.startsWith("node:")).map((key) => key.slice(5)),
       reset() {
         emptyReplies.clear();
+        restUntil.clear();
         goodNodes.clear();
         goodAddresses.clear();
         reported.clear();
@@ -264,9 +276,7 @@
 
     function rangeCandidates() {
       const now = Date.now();
-      const pool = urls()
-        .filter((url) => (health.get(url)?.blockedUntil || 0) <= now)
-        .sort(bySpeed);
+      const pool = rescueCandidates(now);
       if (!pool.length) return urls();
       const firstRange = mediaRangeCount === 0;
       const width = Math.min(firstRange ? pool.length : 6, pool.length);
@@ -313,11 +323,11 @@
       return candidates.slice(0, 8);
     }
 
-    function rescueCandidates() {
-      const now = Date.now();
-      return urls()
-        .filter((url) => (health.get(url)?.blockedUntil || 0) <= now)
-        .sort(bySpeed);
+    function rescueCandidates(now = Date.now()) {
+      const pool = urls().filter((url) => (health.get(url)?.blockedUntil || 0) <= now);
+      // ordered() still supplies the full fallback list if the other nodes also stall.
+      const ready = pool.filter((url) => !bans?.resting?.(url, now));
+      return (ready.length ? ready : pool).sort(bySpeed);
     }
 
     function success(url, bps) {
@@ -379,7 +389,8 @@
     // The measured download speed of an address, for weighting piece assignments. 0 when
     // there is none or it has gone stale.
     const speed = (url) => (measuredNow(url) ? measurement(url)?.bps || 0 : 0);
-    return Object.freeze({ allows, failure, ordered, rangeCandidates, rescueCandidates, sample, speed, startupCandidates, status, success, urls });
+    const deferSilent = (url, winner) => bans?.deferSilent?.(url, winner);
+    return Object.freeze({ allows, deferSilent, failure, ordered, rangeCandidates, rescueCandidates, sample, speed, startupCandidates, status, success, urls });
   }
 
   root.__BILI_CDN_RESOLVER_FACTORY__ = Object.freeze({
