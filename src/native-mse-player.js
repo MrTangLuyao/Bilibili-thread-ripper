@@ -830,6 +830,9 @@
       for (const track of candidate.tracks) {
         const index = track.startupIndex + 1;
         track.followupScheduled = true;
+        // While the slower track was scheduling its first segment, fillTrack may have
+        // taken over this one. It owns the next segment even during an asynchronous append.
+        if (track.started || track.prefetches.has(index)) continue;
         const segment = track.sidx.segments[index];
         if (segment) track.prefetches.set(index, segmentDownload(candidate, track, segment, index, {
           priority: 70

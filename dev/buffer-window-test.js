@@ -13,6 +13,8 @@
   let clock = 0;
   let objectUrls = 0;
   let headerDownloads = 0;
+  let secondVideoDownloads = 0;
+  let secondVideoStarted, releaseAudio;
   let autoStalls = 0;
   let paused = false;
 
@@ -110,6 +112,13 @@
           headerDownloads += 1;
           return { bytes, pieceCount: 1, total: null, hosts: [] };
         }
+        // By the time audio schedules its first segment, video has already requested its
+        // second through the sliding window. Startup must not request that segment again.
+        if (secondVideoStarted && options.kind === "audio" && options.startup) await secondVideoStarted;
+        if (releaseAudio && options.kind === "video" && range.index === 1) {
+          secondVideoDownloads += 1;
+          releaseAudio();
+        }
         if (options.kind === "video") started[range.index] = performance.now();
         options.onStartupScheduled?.();
         await new Promise((resolve) => setTimeout(resolve, [30, 60, 120][range.index % 3]));
@@ -132,6 +141,7 @@
     const errors = [];
     let state = null;
     let nativeUiReady = false;
+    secondVideoStarted = new Promise(resolve => { releaseAudio = resolve; });
     const player = root.__BILI_NATIVE_MSE_PLAYER_FACTORY__.createNativePlayer({
       container: document.querySelector(".bpx-player-container"),
       playinfo: { data: { dash: { duration: SEGMENT_COUNT * SEGMENT_SECONDS, video: [representation(80, "video/mp4", "avc1.640028", 2000000)], audio: [representation(30280, "audio/mp4", "mp4a.40.2", 128000)] } } },
@@ -159,6 +169,7 @@
     const deadline = performance.now() + 8000;
     while (performance.now() < deadline && !(state?.bufferedAhead >= 44)) await sleep(25);
     const filledAhead = state?.bufferedAhead || 0;
+    const startedOnce = secondVideoDownloads === 1 && player.getDebug().playbackActivated;
     // A control overlay disappearing later must not reapply the first-load budget.
     nativeUiReady = false;
 
@@ -212,7 +223,7 @@
       && !player.ownsMediaUrl("http://[");
     player.destroy({ resumeNative: false });
 
-    const output = { errors, filledAhead, lateStarts, removalsAfterJump, removalsAfterSmallStep, removalsAfterLargeStep, seek };
+    const output = { errors, secondVideoDownloads, startedOnce, filledAhead, lateStarts, removalsAfterJump, removalsAfterSmallStep, removalsAfterLargeStep, seek };
     output.seekKeptHeaders = seek.headersBeforeSeek === 4 && seek.headersAfterSeek === 4 && seek.sessions === 1 && seek.lastSeekMs > 0 && seek.startedAtTarget;
     output.pausedBeforeUnderflow = pausedBeforeUnderflow;
     output.resumedAfterRefill = resumedAfterRefill;
@@ -224,7 +235,7 @@
     output.prunedOncePerStep = removalsAfterJump.video === 1 && removalsAfterJump.audio === 1
       && removalsAfterSmallStep.video === 1 && removalsAfterSmallStep.audio === 1
       && removalsAfterLargeStep.video === 2 && removalsAfterLargeStep.audio === 2;
-    output.pass = !errors.length && output.filled && output.keptWindowFull && output.prunedOncePerStep && output.seekKeptHeaders && pausedBeforeUnderflow && resumedAfterRefill && ownsFiles && limitedUntilUiReady && output.uiBudgetReleased;
+    output.pass = !errors.length && startedOnce && output.filled && output.keptWindowFull && output.prunedOncePerStep && output.seekKeptHeaders && pausedBeforeUnderflow && resumedAfterRefill && ownsFiles && limitedUntilUiReady && output.uiBudgetReleased;
     result.textContent = JSON.stringify(output);
     result.dataset.pass = String(output.pass);
   };
