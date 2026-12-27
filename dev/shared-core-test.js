@@ -163,6 +163,30 @@ test("a successful transfer or a video change ends a silent node's rest", () => 
   assert.ok(available());
 });
 
+test("a different quality can still use a resting node when its preferred address fails", async () => {
+  const {cdn, idm} = load();
+  const a = "upos-sz-mirrorhw.bilivideo.com", b = "upos-sz-mirrorali.bilivideo.com";
+  const bans = cdn.createBanList();
+  const track = (id, list) => cdn.createResolver({baseUrl: mediaUrl(a).replace("30080", id)}, () => "custom", list, () => [a, b]);
+  const original = track("30080", bans), lower = track("30016", bans);
+  original.deferSilent(mediaUrl(a), mediaUrl(b));
+  assert.equal(lower.rangeCandidates().length, 1);
+  assert.equal(track("30016", null).rangeCandidates().length, 2, "an independent player keeps both nodes");
+  const calls = [];
+  const downloader = idm.createDownloader({
+    getSettings: () => ({concurrency: 8}),
+    nativeFetch: async url => {
+      const host = new URL(url).hostname;
+      calls.push(host);
+      if (host === b) return new Response("", {status: 403});
+      return new Response(new Uint8Array(1024), {status: 206, headers: {"Content-Range": "bytes 0-1023/4096"}});
+    }
+  });
+  await downloader.downloadRange({start: 0, end: 1023, length: 1024}, lower, {kind: "video", deadlineMs: 3000});
+  assert.deepEqual(calls, [b, a]);
+  assert.ok(original.rangeCandidates().includes(mediaUrl(a)), "the successful fallback clears the rest");
+});
+
 test("startup probes and a primary that sent data do not put a node to rest", {timeout: 10000}, async () => {
   for (const probe of [true, false]) {
     const {cdn, idm} = load();

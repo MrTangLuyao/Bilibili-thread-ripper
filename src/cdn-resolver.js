@@ -142,6 +142,13 @@
       if (!node || node === hostOf(winner) || restUntil.get(node) > now) return;
       restUntil.set(node, now + 15000);
     }
+    function preferResponsive(pool, now) {
+      if (!restUntil.size) return pool;
+      for (const [node, until] of restUntil) if (until <= now) restUntil.delete(node);
+      if (!restUntil.size) return pool;
+      const ready = pool.filter((url) => !restUntil.has(hostOf(url)));
+      return ready.length ? ready : pool;
+    }
     const goodNodes = new Set();
     const goodAddresses = new Set();
     const reported = new Set();
@@ -172,7 +179,7 @@
 
     return Object.freeze({
       deferSilent,
-      resting: (url, now) => restUntil.size > 0 && restUntil.get(hostOf(url)) > now,
+      preferResponsive,
       record(url, receivedBytes, error) {
         if (error?.name === "AbortError" || Number(receivedBytes) > 0) return false;
         const node = hostOf(url);
@@ -326,8 +333,7 @@
     function rescueCandidates(now = Date.now()) {
       const pool = urls().filter((url) => (health.get(url)?.blockedUntil || 0) <= now);
       // ordered() still supplies the full fallback list if the other nodes also stall.
-      const ready = pool.filter((url) => !bans?.resting?.(url, now));
-      return (ready.length ? ready : pool).sort(bySpeed);
+      return (bans?.preferResponsive?.(pool, now) || pool).sort(bySpeed);
     }
 
     function success(url, bps) {
