@@ -603,6 +603,92 @@ test("a deadline that moves closer while a piece downloads still brings its copy
   assert.ok(Date.now()-began<3000,`finished long before the first copy would have: ${Date.now()-began} ms`);
 });
 
+// Nodes named in quiet send 32 KiB of a piece and then nothing for that many ms.
+function quietNodes(quiet,delay=20){
+  const asked=[];
+  const nativeFetch=async(url,init)=>{
+    const host=new URL(url).hostname,{start,end}=rangeOf(init),began=performance.now();
+    asked.push({host,start,at:began});
+    if(!(host in quiet)){
+      await new Promise(resolve=>setTimeout(resolve,delay));
+      return ok(start,end,8388608);
+    }
+    let timer;
+    const body=new ReadableStream({
+      start(controller){
+        controller.enqueue(pattern(start,Math.min(32768,end-start+1)));
+        if(Number.isFinite(quiet[host]))timer=setTimeout(()=>{controller.enqueue(pattern(start+32768,end-start+1-32768));controller.close();},quiet[host]);
+      },
+      cancel(){clearTimeout(timer);}
+    });
+    return new Response(body,{status:206,headers:{"Content-Range":`bytes ${start}-${end}/8388608`}});
+  };
+  return {asked,nativeFetch};
+}
+const listed=(...hosts)=>{const all=hosts.map(mediaUrl);return {urls:()=>all,ordered:()=>all,rescueCandidates:()=>all.slice(1),rangeCandidates:()=>all.slice(0,1),allows:()=>true,success(){},sample(){},failure(){},speed:()=>9*1048576};};
+const onePiece=(downloader,resolver,index=0)=>{
+  const due=performance.now()+500,start=index*65536;
+  return downloader.downloadRange({start,end:start+65535,length:65536},resolver,{parallel:true,kind:"video",deadlineAt:()=>due});
+};
+test("a canceled standby timer does not hide HTTP errors from failed copies",{timeout:30000},async()=>{
+  for(const status of [403,503]){
+    const {idm}=load(),hosts=["ali","hw","bos","08c"].map(x=>"upos-sz-mirror"+x+".bilivideo.com");
+    const downloader=idm.createDownloader({getSettings:()=>({concurrency:8}),
+      nativeFetch:async()=>new Response(null,{status})});
+    await assert.rejects(onePiece(downloader,listed(...hosts)),error=>error.name!=="AbortError"&&error.status===status);
+  }
+});
+test("canceling a download while the standby timer runs still cancels the whole piece",{timeout:10000},async()=>{
+  const {idm}=load(),hosts=["ali","hw","bos"].map(x=>"upos-sz-mirror"+x+".bilivideo.com");
+  const controller=new AbortController(),reason=new DOMException("seek","AbortError");
+  let calls=0;
+  const downloader=idm.createDownloader({getSettings:()=>({concurrency:8}),
+    nativeFetch:async(url,{signal})=>new Promise((resolve,reject)=>{
+      calls++;
+      signal.addEventListener("abort",()=>reject(signal.reason),{once:true});
+      setTimeout(()=>controller.abort(reason),30);
+    })});
+  const pending=downloader.downloadRange({start:0,end:65535,length:65536},listed(...hosts),
+    {kind:"video",parallel:true,signal:controller.signal,deadlineAt:()=>performance.now()+500});
+  await assert.rejects(pending,error=>error===reason);
+  assert.equal(calls,1);
+});
+test("a piece that goes quiet midway shortly before playback needs it is copied early, from where it stopped",{timeout:30000},async()=>{
+  const {idm}=load(),A="upos-sz-mirrorali.bilivideo.com",B="upos-sz-mirrorhw.bilivideo.com";
+  const {asked,nativeFetch}=quietNodes({[A]:Infinity});
+  const downloader=idm.createDownloader({getSettings:()=>({concurrency:8}),nativeFetch});
+  const result=await onePiece(downloader,listed(A,B));
+  assert.ok(result.bytes.every((value,i)=>value===i%251));
+  assert.deepEqual(asked.map(item=>[item.host,item.start]),[[A,0],[B,32768]]);
+  assert.ok(asked[1].at-asked[0].at<650,`copied after ${Math.round(asked[1].at-asked[0].at)} ms`);
+});
+test("when both copies of a piece go quiet, one more node is asked before the stall timeout",{timeout:30000},async()=>{
+  const {idm}=load(),A="upos-sz-mirrorali.bilivideo.com",B="upos-sz-mirrorhw.bilivideo.com",C="upos-sz-mirrorbos.bilivideo.com",D="upos-sz-mirror08c.bilivideo.com";
+  const {asked,nativeFetch}=quietNodes({[A]:Infinity,[B]:Infinity});
+  const downloader=idm.createDownloader({getSettings:()=>({concurrency:8}),nativeFetch});
+  const began=performance.now(),result=await onePiece(downloader,listed(A,B,C,D));
+  assert.ok(result.bytes.every((value,i)=>value===i%251));
+  assert.deepEqual(asked.map(item=>item.host),[A,B,C],"one more node, not all of them");
+  assert.ok(performance.now()-began<3500,"well before the 4 s stall timeout");
+});
+test("silence on several nodes at once is the line: no early copies",{timeout:30000},async()=>{
+  const {idm}=load(),A="upos-sz-mirrorali.bilivideo.com",B="upos-sz-mirrorhw.bilivideo.com",C="upos-sz-mirrorbos.bilivideo.com";
+  const {asked,nativeFetch}=quietNodes({[A]:500,[B]:500});
+  const downloader=idm.createDownloader({getSettings:()=>({concurrency:8}),nativeFetch});
+  await Promise.all([onePiece(downloader,listed(A,C),0),onePiece(downloader,listed(B,C),1)]);
+  assert.deepEqual(asked.map(item=>item.host),[A,B]);
+});
+test("a node whose pause passed by itself is given longer the next time",{timeout:30000},async()=>{
+  const {idm}=load(),A="upos-sz-mirrorali.bilivideo.com",B="upos-sz-mirrorhw.bilivideo.com";
+  const {asked,nativeFetch}=quietNodes({[A]:420},400);
+  const downloader=idm.createDownloader({getSettings:()=>({concurrency:8}),nativeFetch});
+  const counts=[];
+  for(let index=0;index<3;index+=1){
+    await onePiece(downloader,listed(A,B),index);
+    counts.push(asked.filter(item=>item.host===B).length);
+  }
+  assert.deepEqual(counts,[1,1,1],"only the first pause brings a copy");
+});
 test("an instant answer to the startup probe stops the other candidates before they ask",{timeout:30000},async()=>{
   const {idm}=load();
   const hosts=["upos-sz-mirrorali.bilivideo.com","upos-sz-mirrorhw.bilivideo.com","upos-sz-mirrorbos.bilivideo.com","upos-sz-mirror08c.bilivideo.com"];
