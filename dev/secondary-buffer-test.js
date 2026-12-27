@@ -3,6 +3,7 @@
 //             a drag ahead into it downloads nothing again;
 // ?case=off   the downloads stop where the buffer does, as they always did;
 // ?case=limit 20 MB segments: what waits in memory stays under the memory limit.
+// ?case=adaptive the reserve follows the same pause and playback-rate limits as playback.
 (async function runSecondaryBufferTest(root) {
   "use strict";
 
@@ -50,10 +51,14 @@
     segment_base: { initialization: "0-99", index_range: "100-999" } });
   const playinfo = { data: { dash: { duration: 160,
     video: [representation(80, "avc1.640028")], audio: [representation(30280, "mp4a.40.2")] } } };
+  const adaptive = testCase === "adaptive";
+  const settings = { enabled: true, mode: "mainland", concurrency: 8, autoConcurrency: false,
+    bufferAheadSeconds: 180, secondaryBuffer: testCase !== "off", adaptiveBuffer: adaptive };
+  if (adaptive) video.playbackRate = 2;
   const player = root.__BILI_NATIVE_MSE_PLAYER_FACTORY__.createNativePlayer({
     container: document.querySelector(".bpx-player-container"), playinfo,
-    initialTime: 0, initialResume: true, preferredQuality: 80, preferredCodec: "avc",
-    getSettings: () => ({ enabled: true, mode: "mainland", concurrency: 8, autoConcurrency: false, bufferAheadSeconds: 180, secondaryBuffer: testCase !== "off" }),
+    initialTime: 0, initialResume: !adaptive, preferredQuality: 80, preferredCodec: "avc",
+    getSettings: () => settings,
     nativeFetch: () => Promise.reject(new Error("no network in this test")),
     onFatal: error => errors.push(String(error?.message || error))
   });
@@ -70,9 +75,7 @@
   };
 
   const checks = {};
-  try {
-    const deadline = performance.now() + 5000;
-    while (!player.getDebug().playbackActivated && performance.now() < deadline) await sleep(20);
+  async function checkFixed() {
     await sleep(3000);
     const start = { reserveSeconds: reserve().seconds, downloaded: downloads.size, maxBytes: reserve().bytes, limitBytes: reserve().limitBytes };
     await play(50);
@@ -90,6 +93,38 @@
     } else {
       checks.pass = start.maxBytes <= start.limitBytes && start.maxBytes > start.limitBytes / 2 && checks.twice.length === 0;
     }
+  }
+
+  // Two-second segments. Count all requests, including the reserve beyond the 20 s quota.
+  async function checkAdaptive() {
+    const filled = async (expected) => {
+      player.applySettings();
+      const until = performance.now() + 3500;
+      while (downloads.size < expected && performance.now() < until) await sleep(20);
+      await sleep(250);
+      return downloads.size;
+    };
+    checks.paused = await filled(3);
+    await video.play();
+    checks.double = await filled(12);
+    video.playbackRate = 3;
+    settings.bufferAheadSeconds = 30;
+    checks.capped = await filled(15);
+    settings.bufferAheadSeconds = 180;
+    checks.triple = await filled(18);
+    video.pause();
+    checks.kept = await filled(18);
+    settings.adaptiveBuffer = false;
+    checks.fixed = await filled(80);
+    checks.pass = checks.paused === 3 && checks.double === 12 && checks.capped === 15
+      && checks.triple === 18 && checks.kept === 18 && checks.fixed === 80;
+  }
+
+  try {
+    const deadline = performance.now() + 5000;
+    while (!player.getDebug().playbackActivated && performance.now() < deadline) await sleep(20);
+    if (adaptive) await checkAdaptive();
+    else await checkFixed();
   } catch (error) { errors.push(String(error?.message || error)); }
 
   const result = document.getElementById("secondary-buffer-result");

@@ -209,6 +209,7 @@
       hedgeDelayMs: 900,
       // 全接管预缓冲时长: how far ahead the full takeover buffers, one of a few choices.
       bufferAheadSeconds: [30, 45, 90, 180].includes(Number(source.bufferAheadSeconds)) ? Number(source.bufferAheadSeconds) : 45,
+      adaptiveBuffer: source.adaptiveBuffer === true,
       // 二级缓冲: what the browser's buffer has no room for waits in memory (native-mse-player.js).
       // Experimental, off unless switched on.
       secondaryBuffer: source.secondaryBuffer === true,

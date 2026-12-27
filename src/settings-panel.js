@@ -25,7 +25,8 @@
   const GUIDE_ID = "__bilibili_thread_ripper_guide__";
   // The switches of 高级设置: the control's id, the setting it keeps, and whether that setting
   // is on until someone switches it off.
-  const SWITCHES = [["auto-concurrency", "autoConcurrency", false], ["secondary-buffer", "secondaryBuffer", false],
+  const SWITCHES = [["auto-concurrency", "autoConcurrency", false], ["adaptive-buffer", "adaptiveBuffer", false],
+    ["secondary-buffer", "secondaryBuffer", false],
     ["audio-acceleration", "audioAcceleration", true], ["smooth-quality-switch", "smoothQualitySwitch", true],
     ["episode-enabled", "episodeEnabled", true], ["live-enabled", "liveEnabled", false],
     ["block-international", "blockInternational", false], ["floating-button", "floatingButton", true]];
@@ -198,7 +199,7 @@
           </div>
           <div id="panel-buffer" class="tab-panel" role="tabpanel" aria-labelledby="tab-buffer" data-tab-panel="buffer" hidden>
             <div class="block" data-needs-enabled>
-              <section class="controls buffer-controls list" aria-label="缓冲">${sliderRow("预缓冲时长", "bufferAheadSeconds", "buffer-value", "全接管下往前缓冲多久。\n可能受浏览器 150 MiB 的限制。")}${switchRow("二级缓冲（实验性）", "secondary-buffer", "尝试绕过浏览器的视频缓冲容量限制。")}
+              <section class="controls buffer-controls list" aria-label="缓冲">${sliderRow("预缓冲时长", "bufferAheadSeconds", "buffer-value", "全接管下往前缓冲多久。\n可能受浏览器 150 MiB 的限制。")}${switchRow("按倍速调整预读", "adaptive-buffer", "全接管下，按当前倍速预读约 12 秒能看完的内容，受预缓冲时长限制。\n暂停时只预读约 6 秒视频，保留已有缓冲。")}${switchRow("二级缓冲（实验性）", "secondary-buffer", "尝试绕过浏览器的视频缓冲容量限制。")}
               </section>
             </div>
           </div>
