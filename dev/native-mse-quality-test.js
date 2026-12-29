@@ -30,8 +30,12 @@
 
   const selection = factory.selectRepresentations(playinfo);
   const standard = selection.preferred;
+  // The player may pick a different codec after probing the available decoders.
+  const standardFiles = new Set(selection.dash.video.filter(item => item.id === standard.id)
+    .map(item => fileOf(item.baseUrl || item.base_url)).filter(Boolean));
   let lower = selection.videos.find((item) => Number(item.id) !== Number(standard.id));
-  if (new URLSearchParams(location.search).has("mixed")) {
+  const mixed = new URLSearchParams(location.search).has("mixed");
+  if (mixed) {
     // AV1 and AVC can differ slightly in their first frame's presentation time. A raw
     // cut at the SIDX boundary leaves a hole in some of those transitions.
     const dash = selection.dash;
@@ -61,6 +65,7 @@
     container: document.querySelector(".bpx-player-container"),
     identity: { bvid: "quality-test", part: 1 },
     playinfo,
+    preferredCodec: mixed ? "av1" : "",
     initialTime: 0,
     initialResume: true,
     getSettings: () => settings,
@@ -73,7 +78,7 @@
   });
   const debug = () => player.getDebug();
   const ready = (rendition) => debug().qualityId === Number(rendition.id) && debug().playbackActivated
-    && video.videoHeight === rendition.height;
+    && video.videoHeight === rendition.height && (!mixed || debug().codec === (rendition === standard ? "av1" : "avc"));
 
   // 1. Starts at the playinfo's quality and plays.
   let ok = await waitFor(() => ready(standard), 30000);
@@ -94,7 +99,7 @@
   const files = [...new Set(transfers.filter((item) => item.at > settledAt + 500).map((item) => item.file))];
   output.steps.lower = {
     ok: ok && debug().sessionStarts === before.sessions && video.src === before.src && !interruptions.length
-      && !files.includes(fileOf(standard.baseUrl || standard.base_url)),
+      && !files.some(file => standardFiles.has(file)),
     quality: debug().qualityId, sessions: debug().sessionStarts - before.sessions, interruptions: interruptions.slice(),
     timeBefore: +before.time.toFixed(2), timeAfter: +video.currentTime.toFixed(2), filesAfter: files
   };

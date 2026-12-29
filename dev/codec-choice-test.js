@@ -1,8 +1,7 @@
 (function installCodecChoiceTest(root) {
   "use strict";
 
-  // The codec picked in the player's 播放策略 menu decides which representation plays; "默认"
-  // keeps AV1 > HEVC > AVC. A quality without the picked codec falls back to that order.
+  // Without decoding information, "默认" and missing menu choices keep AV1 > HEVC > AVC.
   const CHANNEL = "__BILI_RANGE_ACCELERATOR_V1__";
   const BVID = "BV1codecTest1";
   const select = root.__BILI_NATIVE_MSE_PLAYER_FACTORY__.selectRepresentations;

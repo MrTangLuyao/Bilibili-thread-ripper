@@ -1972,6 +1972,8 @@
         },
         onState(next) {
           if (lifecycle !== playerLifecycle) return;
+          // Codec probing can defer the actual takeover until after the factory returns.
+          if (next.playerState === "loading" && !lockedBuffers.size) suppressNativeSchedulers();
           stats.mode = next.mode || settings.mode;
           stats.playerState = next.playerState || stats.playerState;
           if (next.playerState === "ready" && (takeoverFailureRoute === route || stats.takeoverError?.route === route)) {
