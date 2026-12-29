@@ -546,17 +546,28 @@
       if (timeline.length > 120) timeline.shift();
     }
     const eventController = new AbortController();
-    // The viewer's position and intent, as last seen while our source was on the element.
+    // The viewer's position and intent, as last seen before a source change.
     // Bilibili's player can put its own source for the same video in place at any time, and
     // the element then reads that source's zero and is paused, whatever the viewer had (#54).
     const lastSeen = { time: 0, playing: false };
+    let pendingViewerPaused = false;
+    // While the first selection waits, the native player may still be attaching its
+    // first source. Only replacing an existing one calls for a retake (e.g. Hi-Res).
+    let nativeSrc = video.getAttribute("src");
+    let externalSourceDetected = false;
+    function sameSource() {
+      if (session) return video.src === session.objectUrl;
+      const src = video.getAttribute("src");
+      if (!nativeSrc) nativeSrc = src;
+      return src === nativeSrc;
+    }
     // When a pause() made during a wait for data last took back the wish to play.
     let heldPauseAt = -Infinity;
     const sourceObserver = new MutationObserver(() => {
       const candidate = session;
-      if (destroyed || !candidate || candidate.disposed || video.src === candidate.objectUrl) return;
-      if (candidate.externalSourceDetected) return;
-      candidate.externalSourceDetected = true;
+      if (destroyed || externalSourceDetected || candidate?.disposed || sameSource()) return;
+      externalSourceDetected = true;
+      selecting = false;
       // Bilibili's player pauses the element right before it puts its own source in place.
       // That pause belongs to the switch: read as the viewer's, the retake stayed paused at
       // zero while Bilibili went on showing the video playing (#65). A playing element's own
@@ -567,9 +578,11 @@
         note("pause taken as the switch's", `${Math.round(sincePause)} ms before the new source`);
       }
       rememberNativeRestore(restoreKey, lastSeen.time);
-      candidate.controller.abort(new DOMException("B站原生播放器正在切换媒体源", "AbortError"));
-      clearInterval(candidate.timer);
-      clearTimeout(candidate.endRetryTimer);
+      if (candidate) {
+        candidate.controller.abort(new DOMException("B站原生播放器正在切换媒体源", "AbortError"));
+        clearInterval(candidate.timer);
+        clearTimeout(candidate.endRetryTimer);
+      }
       sourceObserver.disconnect();
       options.onNativeSourceChange?.({ src: video.currentSrc || video.src || "" });
     });
@@ -607,7 +620,7 @@
     const pauseElement = () => (reportsIntent ? realPause.call(video) : video.pause());
     function holdingForPlay() {
       const candidate = session;
-      return Boolean(candidate && sessionIsCurrent(candidate) && !candidate.externalSourceDetected
+      return Boolean(candidate && sessionIsCurrent(candidate)
         && (!candidate.playbackActivated || candidate.recovering) && candidate.resumeWanted && elementPaused());
     }
     // Only for a moment, though. Bilibili's player reads video.paused when it hears "pause";
@@ -630,11 +643,31 @@
       if (current?.isTrusted && current.target === video && !VIEWER_INPUT.test(current.type)) return false;
       return viewerActed();
     }
+    // Before the first session, pause() on an already paused element sends no event.
+    // Keep an explicit pause distinct from starting with autoplay off (#61).
+    function notePendingIntent(playing, event) {
+      if (externalSourceDetected || !sameSource()) return;
+      // Even a pause made by the core can be the last look at the old position.
+      lastSeen.time = playbackPosition();
+      if (event) {
+        // A quick play then pause can leave a stale play event in the queue. A pause
+        // delivered on the old source, unlike the switch's dropped pause, counts (#65).
+        if (playing === elementPaused()) return;
+        heldPauseAt = -Infinity;
+        if (!viewerActed()) return;
+      } else {
+        if (!viewersCall()) return;
+        if (!playing && lastSeen.playing) heldPauseAt = performance.now();
+      }
+      pendingViewerPaused = !playing;
+      lastSeen.playing = playing;
+    }
     // A viewer who paused while the start loaded means the video to stay paused once it is
     // ready, and the core's autoplay used to start it anyway (#61).
     function holdsBackPlay() {
       const candidate = session;
-      return Boolean(candidate && sessionIsCurrent(candidate) && !candidate.playbackActivated
+      if (!candidate) return pendingViewerPaused && !externalSourceDetected && sameSource();
+      return Boolean(sessionIsCurrent(candidate) && !candidate.playbackActivated
         && !candidate.resumeWanted && candidate.viewerPaused && !viewersCall());
     }
     if (reportsIntent) {
@@ -643,6 +676,7 @@
         configurable: true,
         writable: true,
         value() {
+          if (!session) notePendingIntent(false);
           if (!holdingForPlay()) return pauseElement();
           // While the start loads, a pause() is the viewer's only right after a click or a key
           // press, as for play(). Bilibili's core pauses the element then too: right before
@@ -662,6 +696,7 @@
         configurable: true,
         writable: true,
         value() {
+          if (!session) notePendingIntent(true);
           if (!holdsBackPlay()) return realPlay.apply(video, arguments);
           note("play held back", "paused by the viewer during the start");
           // What the browser answers a play() that a pause interrupted.
@@ -685,7 +720,7 @@
     });
 
     function sessionIsCurrent(candidate) {
-      return !destroyed && session === candidate && !candidate.disposed && !candidate.externalSourceDetected;
+      return !destroyed && !externalSourceDetected && session === candidate && !candidate.disposed;
     }
 
     function presentedVideo() {
@@ -1418,7 +1453,7 @@
     }
 
     async function startSession(representation, playbackState) {
-      if (destroyed || session?.externalSourceDetected) return;
+      if (destroyed || externalSourceDetected) return;
       downloaderFactory.autoConcurrency?.newSession();
       const previous = session;
       // Read once: selection can be replaced by a new playinfo while this session starts.
@@ -1432,7 +1467,7 @@
       ownMediaSources.add(mediaSource);
       const objectUrl = URL.createObjectURL(mediaSource);
       const candidate = {
-        disposed: false, fatal: false, externalSourceDetected: false, generation: 0,
+        disposed: false, fatal: false, generation: 0,
         seekPending: false, qualityRequest: null, videoSplice: null, qualityBoundary: null,
         controller: new AbortController(), mediaSource, objectUrl,
         timer: null, endRetryTimer: null, tracks: [], ending: false, streamEnded: false,
@@ -1444,7 +1479,8 @@
         startupWaitingEvents: 0, resumeWanted: playbackState.resume, ownPauses: 0, takeoverPause: false, holdStartedAt: 0, holdTimer: null,
         // A start that replaces one the viewer paused (a quality switch while it loads) is
         // one the viewer paused too.
-        viewerPaused: Boolean(previous?.viewerPaused && !previous.playbackActivated && !playbackState.resume),
+        viewerPaused: !playbackState.resume && (previous
+          ? previous.viewerPaused && !previous.playbackActivated : pendingViewerPaused),
         volume: playbackState.volume, muted: playbackState.muted, playbackRate: playbackState.playbackRate,
         startTime: Math.max(0, Number(playbackState.time) || 0),
         forceStartTime: Boolean(playbackState.forceTime),
@@ -1692,15 +1728,15 @@
     // video again (#61). Only a play or pause right after a click or a key press counts then
     // (see viewerActed).
     const changesIntent = (candidate) => (candidate.playbackActivated ? candidate.recovering : viewerActed());
-    video.addEventListener("play", () => {
+    video.addEventListener("play", (event) => {
       const candidate = session;
-      if (!candidate && viewerActed()) lastSeen.playing = true;
-      if (candidate && sessionIsCurrent(candidate) && changesIntent(candidate)) candidate.resumeWanted = true;
+      if (!candidate) return notePendingIntent(true, event);
+      if (sessionIsCurrent(candidate) && changesIntent(candidate)) candidate.resumeWanted = true;
     }, { signal: eventController.signal });
-    video.addEventListener("pause", () => {
+    video.addEventListener("pause", (event) => {
       const candidate = session;
-      if (!candidate && viewerActed()) lastSeen.playing = false;
-      if (!candidate || !sessionIsCurrent(candidate)) return;
+      if (!candidate) return notePendingIntent(false, event);
+      if (!sessionIsCurrent(candidate)) return;
       if (candidate.takeoverPause) candidate.takeoverPause = false;
       else if (candidate.ownPauses > 0) candidate.ownPauses -= 1;
       else if (changesIntent(candidate)) {
@@ -1736,7 +1772,7 @@
     // progress bar, or a quality change during loading, leave the video paused for good.
     function wantsToPlay() {
       const candidate = session;
-      if (!candidate || candidate.externalSourceDetected) return lastSeen.playing;
+      if (!candidate || externalSourceDetected) return lastSeen.playing;
       if (sessionIsCurrent(candidate) && (!candidate.playbackActivated || candidate.recovering)) return Boolean(candidate.resumeWanted);
       return !elementPaused();
     }
@@ -1745,17 +1781,16 @@
     // element its source, which reads zero until the session has moved it to its start.
     function playbackPosition() {
       const candidate = session;
+      if (externalSourceDetected) return lastSeen.time;
       const current = Number(video.currentTime) || 0;
       // The native element may have advanced during the probe. An explicit retake or
       // episode start still belongs to the new video, even if the element shows the old one.
       if (!candidate) return hasInitialTime ? initialTime : current;
-      if (candidate.externalSourceDetected) return lastSeen.time;
       return current === 0 && sessionIsCurrent(candidate) && !candidate.playbackActivated ? candidate.startTime : current;
     }
 
     function noteViewer() {
-      const candidate = session;
-      if (!candidate || !sessionIsCurrent(candidate) || video.src !== candidate.objectUrl) return;
+      if (destroyed || externalSourceDetected || session?.disposed || !sameSource()) return;
       lastSeen.time = playbackPosition();
       lastSeen.playing = wantsToPlay();
     }
@@ -1835,7 +1870,7 @@
     }
 
     async function updatePlayinfo(playinfo) {
-      if (destroyed) return;
+      if (destroyed || externalSourceDetected) return;
       // Bilibili's page and the timed refresh both bring playinfos, and the one that arrives
       // last is not always the newer one. An older one is dropped whole: kept as the current
       // playinfo it would hand its addresses to the next session, after a seek or a quality
@@ -1858,15 +1893,17 @@
       let settling = !session && nativeSourceSettled(video);
       selecting = Boolean(next.pending || settling);
       if (next.pending) await next.pending;
-      if (destroyed || request !== selectionRequests || session?.externalSourceDetected) return;
+      if (destroyed || request !== selectionRequests || externalSourceDetected) return;
       const elapsed = Math.round(performance.now() - started);
       // The native source may have opened while decodingInfo was pending.
       if (!session && next.pending && !settling) settling = nativeSourceSettled(video);
       if (settling) {
         await settling;
-        if (destroyed || request !== selectionRequests) return;
+        if (destroyed || request !== selectionRequests || externalSourceDetected) return;
         note("waited for Bilibili's source buffers", `${Math.round(performance.now() - started)} ms`);
       }
+      // A synchronous menu change can also get here before the src observer runs.
+      if (!session && !sameSource()) return;
       selecting = false;
       const codec = codecFamily(next.preferred);
       const reason = codec === preferredCodec ? "preferred" : next.efficient ? "power efficient" : "fallback";
