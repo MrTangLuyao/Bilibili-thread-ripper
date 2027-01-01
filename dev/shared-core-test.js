@@ -114,6 +114,103 @@ test("the downloader reports received bytes, bans a silent node and stops using 
   assert.equal(resolver.allows(mediaUrl(DEAD)),true);
 });
 
+test("a silent primary rescued by a second node rests across tracks without being banned", { timeout: 10000 }, async () => {
+  const {cdn, idm, advance} = load();
+  const a = "upos-sz-mirrorhw.bilivideo.com", b = "upos-sz-mirrorali.bilivideo.com";
+  const bans = cdn.createBanList();
+  const track = (url, hosts = [a, b]) => cdn.createResolver({baseUrl: url}, () => "custom", bans, () => hosts);
+  const video = track(mediaUrl(a)), audio = track(mediaUrl(a).replace("30080", "30280"));
+  const hosts = resolver => Array.from(resolver.rangeCandidates(), url => new URL(url).hostname);
+  const calls = [];
+  const downloader = idm.createDownloader({
+    getSettings: () => ({concurrency: 8}),
+    nativeFetch: (url, {signal}) => {
+      const host = new URL(url).hostname;
+      calls.push(host);
+      if (host === a) return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), {once: true}));
+      return Promise.resolve(new Response(new Uint8Array(1024), {status: 206, headers: {"Content-Range": "bytes 0-1023/4096"}}));
+    }
+  });
+  const download = resolver => downloader.downloadRange({start: 0, end: 1023, length: 1024}, resolver,
+    {parallel: true, kind: "video", deadlineMs: 3000});
+  await download(video);
+  assert.deepEqual(calls, [a, b]);
+  assert.deepEqual(hosts(audio), [b]);
+  assert.deepEqual(hosts(video), [b]);
+  assert.deepEqual(Array.from(bans.hosts()), []);
+  assert.deepEqual(hosts(track(mediaUrl(a), [a])), [a], "the only route still works");
+  await download(video);
+  assert.deepEqual(calls, [a, b, b]);
+  advance(15001);
+  assert.ok(hosts(audio).includes(a));
+});
+
+test("a successful transfer or a video change ends a silent node's rest", () => {
+  const {cdn} = load();
+  const a = "upos-sz-mirrorhw.bilivideo.com", b = "upos-sz-mirrorali.bilivideo.com";
+  const bans = cdn.createBanList();
+  const resolver = cdn.createResolver({baseUrl: mediaUrl(a)}, () => "custom", bans, () => [a, b]);
+  const available = () => resolver.rangeCandidates().includes(mediaUrl(a));
+  resolver.deferSilent(mediaUrl(a), mediaUrl(a) + "&other=1");
+  assert.ok(available(), "two addresses on the same node");
+  resolver.deferSilent(mediaUrl(a), mediaUrl(b));
+  assert.ok(!available());
+  resolver.success(mediaUrl(a), 0);
+  assert.ok(available());
+  resolver.deferSilent(mediaUrl(a), mediaUrl(b));
+  assert.ok(!available());
+  bans.reset();
+  assert.ok(available());
+});
+
+test("a different quality can still use a resting node when its preferred address fails", async () => {
+  const {cdn, idm} = load();
+  const a = "upos-sz-mirrorhw.bilivideo.com", b = "upos-sz-mirrorali.bilivideo.com";
+  const bans = cdn.createBanList();
+  const track = (id, list) => cdn.createResolver({baseUrl: mediaUrl(a).replace("30080", id)}, () => "custom", list, () => [a, b]);
+  const original = track("30080", bans), lower = track("30016", bans);
+  original.deferSilent(mediaUrl(a), mediaUrl(b));
+  assert.equal(lower.rangeCandidates().length, 1);
+  assert.equal(track("30016", null).rangeCandidates().length, 2, "an independent player keeps both nodes");
+  const calls = [];
+  const downloader = idm.createDownloader({
+    getSettings: () => ({concurrency: 8}),
+    nativeFetch: async url => {
+      const host = new URL(url).hostname;
+      calls.push(host);
+      if (host === b) return new Response("", {status: 403});
+      return new Response(new Uint8Array(1024), {status: 206, headers: {"Content-Range": "bytes 0-1023/4096"}});
+    }
+  });
+  await downloader.downloadRange({start: 0, end: 1023, length: 1024}, lower, {kind: "video", deadlineMs: 3000});
+  assert.deepEqual(calls, [b, a]);
+  assert.ok(original.rangeCandidates().includes(mediaUrl(a)), "the successful fallback clears the rest");
+});
+
+test("startup probes and a primary that sent data do not put a node to rest", {timeout: 10000}, async () => {
+  for (const probe of [true, false]) {
+    const {cdn, idm} = load();
+    const a = "upos-sz-mirrorhw.bilivideo.com", b = "upos-sz-mirrorali.bilivideo.com";
+    const resolver = cdn.createResolver({baseUrl: mediaUrl(a)}, () => "custom", cdn.createBanList(), () => [a, b]);
+    const calls = [];
+    const downloader = idm.createDownloader({
+      getSettings: () => ({concurrency: 8}),
+      nativeFetch: async url => {
+        const host = new URL(url).hostname;
+        calls.push(host);
+        const body = host === a ? new ReadableStream({
+          start(controller) { if (!probe) controller.enqueue(new Uint8Array(128)); }
+        }) : new Uint8Array(1024);
+        return new Response(body, {status: 206, headers: {"Content-Range": "bytes 0-1023/4096"}});
+      }
+    });
+    await downloader.downloadRange({start: 0, end: 1023, length: 1024}, resolver,
+      {startup: probe, onOrderedChunk: async () => {}, kind: "video", deadlineMs: 3000});
+    assert.deepEqual(calls, [a, b]);
+    assert.ok(resolver.rangeCandidates().includes(mediaUrl(a)));
+  }
+});
+
 const AKAMAI="upos-hz-mirrorakam.akamaized.net";
 const akamaiUrl=os=>`https://${AKAMAI}/upgcxcode/00/00/1/1-1-30080.m4s?deadline=1&os=${os}`;
 const refused=Object.assign(new Error("Range 校验失败：HTTP 403"),{status:403});

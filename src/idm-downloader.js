@@ -752,7 +752,7 @@
           else signal?.addEventListener("abort", cancelAll, { once: true });
           // A first copy that is refused at once (HTTP 403) should not leave the piece idle
           // for the rest of the hedge delay.
-          let firstFailed = () => {};
+          let primaryFailed = false, firstFailed = () => {};
           const firstFailure = new Promise((resolve) => { firstFailed = resolve; });
           let firstStartedAt = 0, deadlineDeficitSamples = 0, firstBecameStraggler = () => {};
           const firstStraggler = new Promise((resolve) => { firstBecameStraggler = resolve; });
@@ -846,12 +846,19 @@
               return result;
             } catch (error) {
               keepProgress(base, recorder);
-              if (!pairIndex) firstFailed();
+              if (!pairIndex) {
+                primaryFailed = true;
+                firstFailed();
+              }
               throw error;
             }
           })());
           try {
             const winner = await Promise.any(attempts);
+            // Only a delayed rescue that beats a still silent primary counts. Startup
+            // probes race on purpose, and a canceled seek says nothing about a node.
+            if (hasDeadline && !probe && !signal?.aborted && !primaryFailed && winner.url !== pair[0]
+                && contexts[0]?.recorder.bytes === 0) resolver.deferSilent?.(pair[0], winner.url);
             controllers.forEach((controller) => {
               if (!controller.signal.aborted) controller.abort(new DOMException("并发副本已取消", "AbortError"));
             });
