@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili 线程撕裂者 Canary
 // @namespace    https://github.com/MrTangLuyao/Bilibili-thread-ripper
-// @version      2027.1.1.1
+// @version      2027.1.1.2
 // @description  测试版：跟着开发中的最新代码自动更新，可能不稳定。解决海外B站卡顿的最后一个脚本
 // @icon         https://raw.githubusercontent.com/MrTangLuyao/Bilibili-thread-ripper/main/icons/icon-128.png
 // @author       MrTangLuyao
@@ -474,6 +474,7 @@ const chrome = (() => {
       hedgeDelayMs: 900,
       // 全接管预缓冲时长: how far ahead the full takeover buffers, one of a few choices.
       bufferAheadSeconds: [30, 45, 90, 180].includes(Number(source.bufferAheadSeconds)) ? Number(source.bufferAheadSeconds) : 45,
+      adaptiveBuffer: source.adaptiveBuffer === true,
       // 二级缓冲: what the browser's buffer has no room for waits in memory (native-mse-player.js).
       // Experimental, off unless switched on.
       secondaryBuffer: source.secondaryBuffer === true,
@@ -769,6 +770,21 @@ const chrome = (() => {
   function createBanList(options = {}) {
     const limit = Math.max(1, Math.trunc(Number(options.limit)) || 2);
     const emptyReplies = new Map();
+    // Audio and video share this short rest. A canceled copy is not a failed request:
+    // always keep the node as a fallback, and let any successful transfer clear the rest.
+    const restUntil = new Map();
+    function deferSilent(url, winner) {
+      const node = hostOf(url), now = Date.now();
+      if (!node || node === hostOf(winner) || restUntil.get(node) > now) return;
+      restUntil.set(node, now + 15000);
+    }
+    function preferResponsive(pool, now) {
+      if (!restUntil.size) return pool;
+      for (const [node, until] of restUntil) if (until <= now) restUntil.delete(node);
+      if (!restUntil.size) return pool;
+      const ready = pool.filter((url) => !restUntil.has(hostOf(url)));
+      return ready.length ? ready : pool;
+    }
     const goodNodes = new Set();
     const goodAddresses = new Set();
     const reported = new Set();
@@ -798,6 +814,8 @@ const chrome = (() => {
     }
 
     return Object.freeze({
+      deferSilent,
+      preferResponsive,
       record(url, receivedBytes, error) {
         if (error?.name === "AbortError" || Number(receivedBytes) > 0) return false;
         const node = hostOf(url);
@@ -810,6 +828,7 @@ const chrome = (() => {
       success(url) {
         const node = hostOf(url);
         const address = addressOf(url);
+        restUntil.delete(node);
         if (!node || (goodNodes.has(node) && goodAddresses.has(address))) return;
         goodNodes.add(node);
         goodAddresses.add(address);
@@ -821,6 +840,7 @@ const chrome = (() => {
       hosts: () => [...banned].filter((key) => key.startsWith("node:")).map((key) => key.slice(5)),
       reset() {
         emptyReplies.clear();
+        restUntil.clear();
         goodNodes.clear();
         goodAddresses.clear();
         reported.clear();
@@ -899,9 +919,7 @@ const chrome = (() => {
 
     function rangeCandidates() {
       const now = Date.now();
-      const pool = urls()
-        .filter((url) => (health.get(url)?.blockedUntil || 0) <= now)
-        .sort(bySpeed);
+      const pool = rescueCandidates(now);
       if (!pool.length) return urls();
       const firstRange = mediaRangeCount === 0;
       const width = Math.min(firstRange ? pool.length : 6, pool.length);
@@ -948,11 +966,10 @@ const chrome = (() => {
       return candidates.slice(0, 8);
     }
 
-    function rescueCandidates() {
-      const now = Date.now();
-      return urls()
-        .filter((url) => (health.get(url)?.blockedUntil || 0) <= now)
-        .sort(bySpeed);
+    function rescueCandidates(now = Date.now()) {
+      const pool = urls().filter((url) => (health.get(url)?.blockedUntil || 0) <= now);
+      // ordered() still supplies the full fallback list if the other nodes also stall.
+      return (bans?.preferResponsive?.(pool, now) || pool).sort(bySpeed);
     }
 
     function success(url, bps) {
@@ -1014,7 +1031,8 @@ const chrome = (() => {
     // The measured download speed of an address, for weighting piece assignments. 0 when
     // there is none or it has gone stale.
     const speed = (url) => (measuredNow(url) ? measurement(url)?.bps || 0 : 0);
-    return Object.freeze({ allows, failure, ordered, rangeCandidates, rescueCandidates, sample, speed, startupCandidates, status, success, urls });
+    const deferSilent = (url, winner) => bans?.deferSilent?.(url, winner);
+    return Object.freeze({ allows, deferSilent, failure, ordered, rangeCandidates, rescueCandidates, sample, speed, startupCandidates, status, success, urls });
   }
 
   root.__BILI_CDN_RESOLVER_FACTORY__ = Object.freeze({
@@ -1165,6 +1183,14 @@ const chrome = (() => {
   const HEDGE_SLACK_MS = 1500;
   const HEDGE_PACE = 0.6;
   const HEDGE_FASTER = 1.5;
+  // A first copy that goes quiet midway is copied before the usual hedge delay once playback
+  // could not wait for a later copy: RESCUE_SPARE_MS is left over then. RESCUE_QUIET_MS is the
+  // shortest silence that counts. A node whose pauses were seen to pass is given longer, up to
+  // RESCUE_QUIET_MAX_MS, for RESCUE_MEMORY_MS.
+  const RESCUE_SPARE_MS = 250;
+  const RESCUE_QUIET_MS = 150;
+  const RESCUE_QUIET_MAX_MS = 600;
+  const RESCUE_MEMORY_MS = 30000;
   // Queue classes, served in this order: the startup probe and init/index, then startup
   // pieces, then everything else. A class never waits behind a lower one.
   const QUEUE_CRITICAL = 0, QUEUE_STARTUP = 1, QUEUE_ORDINARY = 2;
@@ -1651,6 +1677,14 @@ const chrome = (() => {
           if (this.staleRemaining <= 0) return false;
           this.staleRemaining -= 1;
           return true;
+        },
+        // For a piece whose copies have all gone quiet. Counted apart: late pieces, which are
+        // many at the start of playback, would have used up the others by then.
+        reserveRemaining: Math.max(1, limit),
+        claimReserve() {
+          if (this.reserveRemaining <= 0) return false;
+          this.reserveRemaining -= 1;
+          return true;
         }
       };
     }
@@ -1698,6 +1732,46 @@ const chrome = (() => {
       }
     }
 
+    const hostOf = (url) => {
+      try { return new URL(url).host; } catch (_error) { return url; }
+    };
+    // The transfers under way that have received something, and when each last did. Silence on
+    // more than one node at once is the line, and one more request would only wait as well.
+    const receiving = new Map();
+    function lineQuiet(now) {
+      const hosts = new Set();
+      for (const transfer of receiving.values()) {
+        if (now - transfer.at < 100) return false;
+        hosts.add(transfer.host);
+      }
+      return hosts.size > 1;
+    }
+    // How long a node's latest pauses lasted when they passed by themselves.
+    const pauses = new Map();
+    function pausePassed(host, ms) {
+      const known = pauses.get(host), at = performance.now();
+      pauses.set(host, { ms: known && at - known.at < RESCUE_MEMORY_MS ? Math.max(ms, known.ms * 0.8) : ms, at });
+    }
+    function quietLimit(host) {
+      const known = pauses.get(host);
+      if (!known || performance.now() - known.at >= RESCUE_MEMORY_MS) return RESCUE_QUIET_MS;
+      return Math.min(RESCUE_QUIET_MAX_MS, Math.max(RESCUE_QUIET_MS, known.ms * 1.5));
+    }
+    function quietMs(copy, now) {
+      if (copy.recorder.bytes !== copy.seenBytes) {
+        copy.seenBytes = copy.recorder.bytes;
+        copy.seenAt = now;
+      }
+      return now - copy.seenAt;
+    }
+    function stuckMidway(first, host, deadlineAt) {
+      const now = performance.now(), quiet = quietMs(first, now);
+      return first.seenBytes >= RESUME_MIN_BYTES && first.seenBytes < first.length
+        && now - first.startedAt >= 250 && quiet >= quietLimit(host)
+        && deadlineAt - now < (meter.pieceMs || RESCUE_SPARE_MS) + RESCUE_SPARE_MS
+        && !lineQuiet(now);
+    }
+
     // begin: called once the request has its connection slot, and returns what to ask for.
     // A copy that waited in the queue resumes from what the first copy has received by then,
     // not from what it had when the copy was queued.
@@ -1727,7 +1801,13 @@ const chrome = (() => {
       const firstByteTimer = setTimeout(() => controller.abort(new DOMException("CDN 首字节超时", "TimeoutError")), settings.firstByteTimeoutMs);
       const totalTimer = setTimeout(() => controller.abort(new DOMException("CDN 子块总耗时超限", "TimeoutError")), settings.attemptTimeoutMs);
       const startedAt = performance.now();
+      const host = hostOf(url);
       const report = event => {
+        if (event.phase === "progress") {
+          const at = performance.now(), last = receiving.get(received)?.at;
+          if (at - last >= RESCUE_QUIET_MS) pausePassed(host, at - last);
+          receiving.set(received, { host, at });
+        }
         const elapsedMs = Math.max(1, performance.now() - startedAt);
         const bps = received.bytes * 1000 / elapsedMs;
         const remaining = Math.max(0, piece.length - received.bytes);
@@ -1788,6 +1868,7 @@ const chrome = (() => {
       } finally {
         clearTimeout(firstByteTimer);
         clearTimeout(totalTimer);
+        receiving.delete(received);
         // Invalid headers can reject before readBody obtains a reader. Stop that
         // response too, otherwise it keeps downloading after releasing the slot.
         controller.abort();
@@ -1867,10 +1948,11 @@ const chrome = (() => {
       };
       const liveProgress = (context) => {
         if (!context) return null;
-        // Snapshot the references only. The first copy may still append chunks.
+        // Snapshot only a usable prefix. A copy still waiting for EOF with every
+        // byte received must not displace a shorter prefix that we can resume.
         const { base, recorder } = context;
         const bytes = (base?.bytes || 0) + recorder.bytes;
-        if (bytes < RESUME_MIN_BYTES) return null;
+        if (bytes < RESUME_MIN_BYTES || bytes >= piece.length) return null;
         return { bytes, chunks: base ? base.chunks.concat(recorder.chunks) : recorder.chunks.slice() };
       };
 
@@ -1891,7 +1973,8 @@ const chrome = (() => {
           // A node banned while this piece was waiting is skipped, unless only banned nodes are left.
           const untried = candidates.filter((url) => !tried.has(url));
           const open = untried.filter(allowed);
-          const pair = (open.length ? open : untried).slice(0, batchWidth);
+          // A third copy can leave just one attempt in this round.
+          const pair = (open.length ? open : untried).slice(0, Math.min(batchWidth, limit - tried.size));
           if (!pair.length) break;
           pair.forEach((url) => tried.add(url));
           const controllers = pair.map(() => new AbortController());
@@ -1900,7 +1983,7 @@ const chrome = (() => {
           else signal?.addEventListener("abort", cancelAll, { once: true });
           // A first copy that is refused at once (HTTP 403) should not leave the piece idle
           // for the rest of the hedge delay.
-          let firstFailed = () => {};
+          let primaryFailed = false, firstFailed = () => {};
           const firstFailure = new Promise((resolve) => { firstFailed = resolve; });
           let firstStartedAt = 0, deadlineDeficitSamples = 0, firstBecameStraggler = () => {};
           const firstStraggler = new Promise((resolve) => { firstBecameStraggler = resolve; });
@@ -1925,8 +2008,8 @@ const chrome = (() => {
             }
           };
           const contexts = [];
-          const attempts = pair.map((url, pairIndex) => (async () => {
-            if (pairIndex) await new Promise((resolve, reject) => {
+          const copy = async (url, pairIndex, waits = pairIndex > 0) => {
+            if (waits) await new Promise((resolve, reject) => {
               let timer = null, settled = false, earlyClaimed = false;
               const finish = (operation) => {
                 if (settled) return;
@@ -1947,6 +2030,8 @@ const chrome = (() => {
               const check = () => {
                 if (settled) return;
                 if (contexts[0] && hedgeDue(contexts[0], delay, deadlineNow(), copyBps(), earlyHedge)) return finish(resolve);
+                if (contexts[0] && kind === "video" && stuckMidway(contexts[0], hostOf(pair[0]), deadlineNow())
+                  && earlyHedge?.claimProgress?.()) return finish(resolve);
                 timer = setTimeout(check, 50);
               };
               if (hasDeadline && !probe) timer = setTimeout(check, 0);
@@ -1972,11 +2057,10 @@ const chrome = (() => {
             const begin = () => {
               if (!pairIndex) firstStartedAt = performance.now();
               base = prefix && prefix.bytes >= RESUME_MIN_BYTES ? prefix : null;
-              if (pairIndex) {
-                const live = liveProgress(contexts[0]);
+              for (let i = 0; i < pairIndex; i += 1) {
+                const live = liveProgress(contexts[i]);
                 if (live && live.bytes > (base?.bytes || 0)) base = live;
               }
-              if (base && base.bytes >= piece.length) base = null;
               const startedAt = performance.now();
               contexts[pairIndex] = { base, recorder, startedAt, seenBytes: 0, seenAt: startedAt, length: piece.length - (base?.bytes || 0) };
               return {
@@ -1994,19 +2078,54 @@ const chrome = (() => {
               return result;
             } catch (error) {
               keepProgress(base, recorder);
-              if (!pairIndex) firstFailed();
+              if (!pairIndex) {
+                primaryFailed = true;
+                firstFailed();
+              }
               throw error;
             }
-          })());
+          };
+          const attempts = pair.map((url, pairIndex) => copy(url, pairIndex));
+          // The second copy has nobody watching it. When it is quiet too, or was left alone by a
+          // first copy that failed, one more node is asked instead of waiting out the stall timeout.
+          let reserveSent = false;
+          if (hasDeadline && !probe && pair.length === 2 && tried.size < limit) {
+            const ended = new Set(), reserve = new AbortController();
+            controllers.push(reserve);
+            attempts.forEach((attempt, index) => attempt.catch(() => {
+              ended.add(index);
+              // Both failed: on to the next two nodes at once.
+              if (ended.size === 2 && !reserveSent) reserve.abort(abortError());
+            }));
+            attempts.push((async () => {
+              while (true) {
+                await pause(50, reserve.signal);
+                const now = performance.now(), delay = hedgeDelayMs(settings);
+                const running = [0, 1].filter((index) => !ended.has(index));
+                if (!running.every((index) => contexts[index] && quietMs(contexts[index], now) >= delay)) continue;
+                const url = candidates.find((other) => !tried.has(other) && allowed(other));
+                if (!url || !earlyHedge?.claimReserve?.()) continue;
+                tried.add(url);
+                reserveSent = true;
+                return copy(url, 2, false);
+              }
+            })());
+          }
           try {
             const winner = await Promise.any(attempts);
+            // Only a delayed rescue that beats a still silent primary counts. Startup
+            // probes race on purpose, and a canceled seek says nothing about a node.
+            if (hasDeadline && !probe && !signal?.aborted && !primaryFailed && winner.url !== pair[0]
+                && contexts[0]?.recorder.bytes === 0) resolver.deferSilent?.(pair[0], winner.url);
             controllers.forEach((controller) => {
               if (!controller.signal.aborted) controller.abort(new DOMException("并发副本已取消", "AbortError"));
             });
             if (settings.autoConcurrency) autoConcurrency.delivered(piece.length);
             return winner;
           } catch (aggregate) {
-            lastError = aggregate?.errors?.at?.(-1) || aggregate;
+            // Promise.any lists errors in input order. An unused standby timer is
+            // canceled internally and must not mask the last real request's status.
+            lastError = aggregate?.errors?.[reserveSent ? pair.length : pair.length - 1] || aggregate;
             if (signal?.aborted) throw abortError(signal.reason);
           } finally {
             signal?.removeEventListener("abort", cancelAll);
@@ -2389,6 +2508,8 @@ const chrome = (() => {
   const STARTUP_BUFFER_MIN_SECONDS = 2.5;
   const STARTUP_BUFFER_MAX_SECONDS = 10;
   const STARTUP_RECOVERY_SECONDS = 6;
+  const ADAPTIVE_WATCH_SECONDS = 12;
+  const ADAPTIVE_MIN_SECONDS = 6;
   const NATIVE_UI_BUFFER_SECONDS = 10;
   const NATIVE_UI_WAIT_MS = 45000;
   const STARTUP_PROTECTION_MS = 20000;
@@ -2472,12 +2593,80 @@ const chrome = (() => {
     return audio === 1 || audio === 2 ? audio : 0;
   }
 
-  // "默认" in the player's 播放策略 menu keeps AV1 > HEVC > AVC. A codec picked there comes
-  // first; a quality that does not have it falls back to that order.
-  function codecPriority(representation, preferredCodec = "") {
-    const family = codecFamily(representation);
-    if (preferredCodec && family === preferredCodec) return 4;
-    return { av1: 3, hevc: 2, avc: 1, other: 0 }[family] || 0;
+  const CODEC_PRIORITY = { av1: 3, hevc: 2, avc: 1, other: 0 };
+  const DECODING_TIMEOUT_MS = 500;
+
+  function qualityKey(item) {
+    return Number(item.id) || `${Number(item.height) || 0}-${Math.round(frameRate(item))}`;
+  }
+
+  function videoDecodingConfig(item) {
+    const video = {
+      contentType: mimeFor(item, "video"),
+      width: Number(item.width), height: Number(item.height),
+      bitrate: Number(item.bandwidth), framerate: frameRate(item)
+    };
+    if (![video.width, video.height, video.bitrate, video.framerate].every((n) => Number.isFinite(n) && n > 0)) return null;
+    return { type: "media-source", video };
+  }
+
+  // Shared by all selections of one player, including a newer playinfo with fresh URLs.
+  // Bound each query from the moment it starts, so a slow codec cannot hold up the next one.
+  function getDecodingInfo(item, cache) {
+    const config = videoDecodingConfig(item);
+    if (!config) return null;
+    const key = JSON.stringify(config);
+    if (cache.has(key)) return cache.get(key);
+    const entry = { pending: null, supported: undefined, efficient: false };
+    cache.set(key, entry);
+    let timer;
+    const timeout = new Promise((resolve) => { timer = setTimeout(resolve, DECODING_TIMEOUT_MS); });
+    const probe = Promise.resolve().then(() => root.navigator.mediaCapabilities.decodingInfo(config));
+    entry.pending = Promise.race([probe, timeout]).catch(() => null).then((info) => {
+      clearTimeout(timer);
+      entry.pending = null;
+      // A timeout or a rejected query only affects this selection. Keep definite
+      // answers, including unsupported codecs, for the lifetime of this player.
+      if (typeof info?.supported !== "boolean") cache.delete(key);
+      entry.supported = info?.supported;
+      entry.efficient = info?.supported === true && info.powerEfficient === true;
+    });
+    return entry;
+  }
+
+  // Candidates of one quality are already in AV1 > HEVC > AVC order. A manual choice
+  // wins even if it costs more power. "smooth" alone can be true for software AV1 (#89).
+  function chooseVideoRepresentation(candidates, codec, checks = []) {
+    return candidates.find((item) => codecFamily(item) === codec)
+      || candidates.find((_, i) => checks[i]?.efficient)
+      || candidates.find((_, i) => checks[i]?.supported !== false)
+      || candidates[0];
+  }
+
+  // Only the target quality can delay a start. The rest supply bitrate estimates for 自动.
+  function probeVideoCodecs(selection, byQuality, codec, cache) {
+    const { videos, preferred } = selection;
+    const target = videos.indexOf(preferred);
+    function refine(index) {
+      const item = videos[index];
+      const candidates = byQuality.get(qualityKey(item));
+      if (codecFamily(item) === codec || candidates.length < 2) return;
+      const checks = candidates.map((candidate) => getDecodingInfo(candidate, cache));
+      // Query in parallel, wait in codec order. An efficient AV1 result decides the
+      // choice even if the AVC query never answers.
+      function finish() {
+        const first = checks.find((check) => check?.pending || check?.efficient);
+        if (first?.pending) return first.pending.then(finish);
+        videos[index] = chooseVideoRepresentation(candidates, codec, checks);
+        if (index === target) {
+          selection.preferred = videos[index];
+          selection.efficient = Boolean(first?.efficient);
+        }
+      }
+      return finish();
+    }
+    selection.pending = refine(target);
+    for (let i = 0; i < videos.length; i++) if (i !== target) refine(i);
   }
 
   function qualityLabel(representation) {
@@ -2522,22 +2711,24 @@ const chrome = (() => {
   // names the one it was asked for, which the native player soon leaves (#69). Without it the
   // quality already playing (currentId) stays, then the playinfo's own. preferredCodec is the
   // codec chosen there, "" for "默认". preferredAudio is the audio chosen there (see
-  // normalizeAudio).
-  function selectRepresentations(playinfo, preferredQuality = 0, preferredCodec = "", preferredAudio = 0, autoQuality = 0, currentId = 0) {
+  // normalizeAudio). A player supplies its decoding cache and waits for selection.pending
+  // before using the selected video. Synchronous manifest inspection needs no probing.
+  function selectRepresentations(playinfo, preferredQuality = 0, preferredCodec = "", preferredAudio = 0, autoQuality = 0, currentId = 0, decodingCache = null) {
     const body = dashBody(playinfo);
     const dash = body?.dash;
     if (!dash) throw new Error("页面没有 DASH 播放清单");
     const codec = normalizeCodec(preferredCodec);
     const byQuality = new Map();
     for (const representation of (dash.video || []).filter((item) => supported(item, "video"))) {
-      const key = Number(representation.id) || `${Number(representation.height) || 0}-${Math.round(frameRate(representation))}`;
-      const existing = byQuality.get(key);
-      if (!existing || codecPriority(representation, codec) > codecPriority(existing, codec) ||
-          (codecPriority(representation, codec) === codecPriority(existing, codec) && (Number(representation.bandwidth) || 0) > (Number(existing.bandwidth) || 0))) {
-        byQuality.set(key, representation);
-      }
+      const key = qualityKey(representation);
+      if (!byQuality.has(key)) byQuality.set(key, []);
+      byQuality.get(key).push(representation);
     }
-    const videos = Array.from(byQuality.values()).sort((a, b) =>
+    const videos = Array.from(byQuality.values(), (candidates) => {
+      candidates.sort((a, b) => CODEC_PRIORITY[codecFamily(b)] - CODEC_PRIORITY[codecFamily(a)]
+        || (Number(b.bandwidth) || 0) - (Number(a.bandwidth) || 0));
+      return chooseVideoRepresentation(candidates, codec);
+    }).sort((a, b) =>
       (Number(b.height) || 0) - (Number(a.height) || 0) || frameRate(b) - frameRate(a) ||
       (Number(b.bandwidth) || 0) - (Number(a.bandwidth) || 0));
     // Dolby and Hi-Res sources keep their tracks in dash.dolby.audio / dash.flac.audio;
@@ -2562,7 +2753,11 @@ const chrome = (() => {
       || byId(requestedQuality)
       || videos.find((item) => (Number(item.height) || 0) <= 2160)
       || videos[0];
-    return { audio, dash, preferred, videos };
+    const selection = { audio, dash, preferred, videos };
+    if (decodingCache && typeof root.navigator?.mediaCapabilities?.decodingInfo === "function") {
+      probeVideoCodecs(selection, byQuality, codec, decodingCache);
+    }
+    return selection;
   }
 
   function representationUrl(representation) {
@@ -2807,14 +3002,18 @@ const chrome = (() => {
     const preferredAudio = normalizeAudio(options.preferredAudio);
     // In 自动, the quality the native player shows (see selectRepresentations).
     let autoQuality = Math.max(0, Math.trunc(Number(options.autoQuality)) || 0);
-    let selection = selectRepresentations(currentPlayinfo, preferredQuality, preferredCodec, preferredAudio, autoQuality);
+    const decodingCache = new Map();
+    const select = (playinfo, currentId = 0) => selectRepresentations(
+      playinfo, preferredQuality, preferredCodec, preferredAudio, autoQuality, currentId, decodingCache);
+    let selection = select(currentPlayinfo);
+    let selectionRequests = 0;
+    let selecting = false;
     // The two representation objects the running session downloads from. Its resolvers keep
     // reading them, so fresh addresses always go into these two and never into a newer
     // selection's copies.
     let selectedVideo = selection.preferred;
     let selectedAudio = selection.audio;
     let sessionStarts = 0;
-    let sessionRequests = 0;
     let session = null;
     let destroyed = false;
     let nativeUiReady = typeof options.isNativeUiReady !== "function";
@@ -2850,17 +3049,28 @@ const chrome = (() => {
       if (timeline.length > 120) timeline.shift();
     }
     const eventController = new AbortController();
-    // The viewer's position and intent, as last seen while our source was on the element.
+    // The viewer's position and intent, as last seen before a source change.
     // Bilibili's player can put its own source for the same video in place at any time, and
     // the element then reads that source's zero and is paused, whatever the viewer had (#54).
     const lastSeen = { time: 0, playing: false };
+    let pendingViewerPaused = false;
+    // While the first selection waits, the native player may still be attaching its
+    // first source. Only replacing an existing one calls for a retake (e.g. Hi-Res).
+    let nativeSrc = video.getAttribute("src");
+    let externalSourceDetected = false;
+    function sameSource() {
+      if (session) return video.src === session.objectUrl;
+      const src = video.getAttribute("src");
+      if (!nativeSrc) nativeSrc = src;
+      return src === nativeSrc;
+    }
     // When a pause() made during a wait for data last took back the wish to play.
     let heldPauseAt = -Infinity;
     const sourceObserver = new MutationObserver(() => {
       const candidate = session;
-      if (destroyed || !candidate || candidate.disposed || video.src === candidate.objectUrl) return;
-      if (candidate.externalSourceDetected) return;
-      candidate.externalSourceDetected = true;
+      if (destroyed || externalSourceDetected || candidate?.disposed || sameSource()) return;
+      externalSourceDetected = true;
+      selecting = false;
       // Bilibili's player pauses the element right before it puts its own source in place.
       // That pause belongs to the switch: read as the viewer's, the retake stayed paused at
       // zero while Bilibili went on showing the video playing (#65). A playing element's own
@@ -2871,9 +3081,11 @@ const chrome = (() => {
         note("pause taken as the switch's", `${Math.round(sincePause)} ms before the new source`);
       }
       rememberNativeRestore(restoreKey, lastSeen.time);
-      candidate.controller.abort(new DOMException("B站原生播放器正在切换媒体源", "AbortError"));
-      clearInterval(candidate.timer);
-      clearTimeout(candidate.endRetryTimer);
+      if (candidate) {
+        candidate.controller.abort(new DOMException("B站原生播放器正在切换媒体源", "AbortError"));
+        clearInterval(candidate.timer);
+        clearTimeout(candidate.endRetryTimer);
+      }
       sourceObserver.disconnect();
       options.onNativeSourceChange?.({ src: video.currentSrc || video.src || "" });
     });
@@ -2911,7 +3123,7 @@ const chrome = (() => {
     const pauseElement = () => (reportsIntent ? realPause.call(video) : video.pause());
     function holdingForPlay() {
       const candidate = session;
-      return Boolean(candidate && sessionIsCurrent(candidate) && !candidate.externalSourceDetected
+      return Boolean(candidate && sessionIsCurrent(candidate)
         && (!candidate.playbackActivated || candidate.recovering) && candidate.resumeWanted && elementPaused());
     }
     // Only for a moment, though. Bilibili's player reads video.paused when it hears "pause";
@@ -2934,11 +3146,31 @@ const chrome = (() => {
       if (current?.isTrusted && current.target === video && !VIEWER_INPUT.test(current.type)) return false;
       return viewerActed();
     }
+    // Before the first session, pause() on an already paused element sends no event.
+    // Keep an explicit pause distinct from starting with autoplay off (#61).
+    function notePendingIntent(playing, event) {
+      if (externalSourceDetected || !sameSource()) return;
+      // Even a pause made by the core can be the last look at the old position.
+      lastSeen.time = playbackPosition();
+      if (event) {
+        // A quick play then pause can leave a stale play event in the queue. A pause
+        // delivered on the old source, unlike the switch's dropped pause, counts (#65).
+        if (playing === elementPaused()) return;
+        heldPauseAt = -Infinity;
+        if (!viewerActed()) return;
+      } else {
+        if (!viewersCall()) return;
+        if (!playing && lastSeen.playing) heldPauseAt = performance.now();
+      }
+      pendingViewerPaused = !playing;
+      lastSeen.playing = playing;
+    }
     // A viewer who paused while the start loaded means the video to stay paused once it is
     // ready, and the core's autoplay used to start it anyway (#61).
     function holdsBackPlay() {
       const candidate = session;
-      return Boolean(candidate && sessionIsCurrent(candidate) && !candidate.playbackActivated
+      if (!candidate) return pendingViewerPaused && !externalSourceDetected && sameSource();
+      return Boolean(sessionIsCurrent(candidate) && !candidate.playbackActivated
         && !candidate.resumeWanted && candidate.viewerPaused && !viewersCall());
     }
     if (reportsIntent) {
@@ -2947,6 +3179,7 @@ const chrome = (() => {
         configurable: true,
         writable: true,
         value() {
+          if (!session) notePendingIntent(false);
           if (!holdingForPlay()) return pauseElement();
           // While the start loads, a pause() is the viewer's only right after a click or a key
           // press, as for play(). Bilibili's core pauses the element then too: right before
@@ -2966,6 +3199,7 @@ const chrome = (() => {
         configurable: true,
         writable: true,
         value() {
+          if (!session) notePendingIntent(true);
           if (!holdsBackPlay()) return realPlay.apply(video, arguments);
           note("play held back", "paused by the viewer during the start");
           // What the browser answers a play() that a pause interrupted.
@@ -2989,7 +3223,7 @@ const chrome = (() => {
     });
 
     function sessionIsCurrent(candidate) {
-      return !destroyed && session === candidate && !candidate.disposed && !candidate.externalSourceDetected;
+      return !destroyed && !externalSourceDetected && session === candidate && !candidate.disposed;
     }
 
     function presentedVideo() {
@@ -3206,6 +3440,10 @@ const chrome = (() => {
       if (candidate.startupPrefetchLaunched || !sessionIsCurrent(candidate) || !candidate.tracks.length) return;
       if (!candidate.tracks.every((track) => track.startupScheduled)) return;
       candidate.startupPrefetchLaunched = true;
+      // A long first segment can already cover the whole target, especially when paused.
+      const prefetchEnd = getSettings().adaptiveBuffer === true
+        ? (Number(video.currentTime) || candidate.startTime) + aheadTarget(candidate, true)
+        : Infinity;
       for (const track of candidate.tracks) {
         const index = track.startupIndex + 1;
         track.followupScheduled = true;
@@ -3213,39 +3451,42 @@ const chrome = (() => {
         // taken over this one. It owns the next segment even during an asynchronous append.
         if (track.started || track.prefetches.has(index)) continue;
         const segment = track.sidx.segments[index];
-        if (segment) track.prefetches.set(index, segmentDownload(candidate, track, segment, index, {
+        if (segment && segment.startTime < prefetchEnd) track.prefetches.set(index, segmentDownload(candidate, track, segment, index, {
           priority: 70
         }));
       }
       ensureBuffer(candidate);
     }
 
-    // How far ahead this session may buffer: the setting, brought down each time the
-    // browser's own buffer quota was hit, and to ten seconds while Bilibili's controls load.
-    function aheadTarget(candidate) {
+    // Use viewing time while playing. A pause to wait for data still counts as playing.
+    function adaptiveSeconds() {
+      if (!wantsToPlay()) return ADAPTIVE_MIN_SECONDS;
+      const rate = Math.abs(Number(video.playbackRate) || 1);
+      return Math.max(ADAPTIVE_MIN_SECONDS, rate * ADAPTIVE_WATCH_SECONDS);
+    }
+
+    function aheadTarget(candidate, includeReserve = false) {
       // Controls and thumbnails still need bandwidth while the native UI loads (#28).
       // Keep enough media for startup without filling the whole forward window yet.
       // Stop checking once ready, and stop waiting after NATIVE_UI_WAIT_MS: an upstream
       // layout change cannot cap buffering forever.
       if (!nativeUiReady) nativeUiReady = performance.now() >= uiWaitUntil || Boolean(options.isNativeUiReady());
       uiBufferLimit = nativeUiReady ? 0 : NATIVE_UI_BUFFER_SECONDS;
-      return Math.min(core.normalizeSettings(getSettings()).bufferAheadSeconds, candidate.bufferAheadLimit || Infinity, uiBufferLimit || Infinity);
+      return bufferTarget(candidate, includeReserve);
+    }
+
+    function bufferTarget(candidate, includeReserve = false) {
+      const settings = core.normalizeSettings(getSettings());
+      const goal = Math.min(settings.bufferAheadSeconds, uiBufferLimit || Infinity,
+        settings.adaptiveBuffer ? adaptiveSeconds() : Infinity);
+      // 二级缓冲 may go beyond the browser's quota, up to the same prefetch goal.
+      return includeReserve && settings.secondaryBuffer ? goal : Math.min(goal, candidate.bufferAheadLimit || Infinity);
     }
 
     // The buffer a start or a recovery waits for must be one the tracks can still reach: with
     // the limit brought down to eight seconds, waiting for ten would never end.
     function reachableSeconds(candidate, seconds) {
       return Math.min(seconds, Math.max(0.5, aheadTarget(candidate) - 2));
-    }
-
-    // 二级缓冲: once the browser's buffer holds what it can, further segments are downloaded up
-    // to the whole 预缓冲时长 and wait in memory, written as playback makes room. Without it
-    // the downloads stop where the buffer does, as they always did.
-    function downloadTarget(candidate) {
-      const settings = core.normalizeSettings(getSettings());
-      // Called in either case: it also refreshes uiBufferLimit, read below.
-      const buffer = aheadTarget(candidate);
-      return settings.secondaryBuffer ? Math.min(settings.bufferAheadSeconds, uiBufferLimit || Infinity) : buffer;
     }
 
     // Bytes of the segments downloaded or on their way and not yet written, both tracks, the
@@ -3275,7 +3516,7 @@ const chrome = (() => {
     }
 
     function scheduleReserve(candidate, track, current) {
-      const target = downloadTarget(candidate);
+      const target = aheadTarget(candidate, true);
       const limit = reserveLimitBytes();
       // A few at a time, like the window that fills the buffer, behind its segments.
       let onTheirWay = 0;
@@ -3302,6 +3543,9 @@ const chrome = (() => {
       track.filling = signal;
       try {
         while (sessionIsCurrent(candidate) && !signal.aborted) {
+          // Until the seek settles, the playhead may have moved but nextIndex still
+          // points to the old position. Avoid prefetching there during a drag.
+          if (seekTimer && candidate.playbackActivated && core.normalizeSettings(getSettings()).adaptiveBuffer) break;
           const current = Number(video.currentTime) || candidate.startTime;
           skipBuffered(track);
           if (track.nextIndex >= track.sidx.segments.length) {
@@ -3722,18 +3966,8 @@ const chrome = (() => {
     }
 
     async function startSession(representation, playbackState) {
-
+      if (destroyed || externalSourceDetected) return;
       downloaderFactory.autoConcurrency?.newSession();
-      if (destroyed) return;
-      const request = ++sessionRequests;
-      const settling = nativeSourceSettled(video);
-      if (settling) {
-        const waitedFrom = performance.now();
-        await settling;
-        note("waited for Bilibili's source buffers", `${Math.round(performance.now() - waitedFrom)} ms`);
-        // A later start replaced this one meanwhile.
-        if (destroyed || request !== sessionRequests) return;
-      }
       const previous = session;
       // Read once: selection can be replaced by a new playinfo while this session starts.
       const audio = selection.audio;
@@ -3746,7 +3980,7 @@ const chrome = (() => {
       ownMediaSources.add(mediaSource);
       const objectUrl = URL.createObjectURL(mediaSource);
       const candidate = {
-        disposed: false, fatal: false, externalSourceDetected: false, generation: 0,
+        disposed: false, fatal: false, generation: 0,
         seekPending: false, qualityRequest: null, videoSplice: null, qualityBoundary: null,
         controller: new AbortController(), mediaSource, objectUrl,
         timer: null, endRetryTimer: null, tracks: [], ending: false, streamEnded: false,
@@ -3758,7 +3992,8 @@ const chrome = (() => {
         startupWaitingEvents: 0, resumeWanted: playbackState.resume, ownPauses: 0, takeoverPause: false, holdStartedAt: 0, holdTimer: null,
         // A start that replaces one the viewer paused (a quality switch while it loads) is
         // one the viewer paused too.
-        viewerPaused: Boolean(previous?.viewerPaused && !previous.playbackActivated && !playbackState.resume),
+        viewerPaused: !playbackState.resume && (previous
+          ? previous.viewerPaused && !previous.playbackActivated : pendingViewerPaused),
         volume: playbackState.volume, muted: playbackState.muted, playbackRate: playbackState.playbackRate,
         startTime: Math.max(0, Number(playbackState.time) || 0),
         forceStartTime: Boolean(playbackState.forceTime),
@@ -4006,13 +4241,15 @@ const chrome = (() => {
     // video again (#61). Only a play or pause right after a click or a key press counts then
     // (see viewerActed).
     const changesIntent = (candidate) => (candidate.playbackActivated ? candidate.recovering : viewerActed());
-    video.addEventListener("play", () => {
+    video.addEventListener("play", (event) => {
       const candidate = session;
-      if (candidate && sessionIsCurrent(candidate) && changesIntent(candidate)) candidate.resumeWanted = true;
+      if (!candidate) return notePendingIntent(true, event);
+      if (sessionIsCurrent(candidate) && changesIntent(candidate)) candidate.resumeWanted = true;
     }, { signal: eventController.signal });
-    video.addEventListener("pause", () => {
+    video.addEventListener("pause", (event) => {
       const candidate = session;
-      if (!candidate || !sessionIsCurrent(candidate)) return;
+      if (!candidate) return notePendingIntent(false, event);
+      if (!sessionIsCurrent(candidate)) return;
       if (candidate.takeoverPause) candidate.takeoverPause = false;
       else if (candidate.ownPauses > 0) candidate.ownPauses -= 1;
       else if (changesIntent(candidate)) {
@@ -4048,8 +4285,8 @@ const chrome = (() => {
     // progress bar, or a quality change during loading, leave the video paused for good.
     function wantsToPlay() {
       const candidate = session;
-      if (candidate?.externalSourceDetected) return lastSeen.playing;
-      if (candidate && sessionIsCurrent(candidate) && (!candidate.playbackActivated || candidate.recovering)) return Boolean(candidate.resumeWanted);
+      if (!candidate || externalSourceDetected) return lastSeen.playing;
+      if (sessionIsCurrent(candidate) && (!candidate.playbackActivated || candidate.recovering)) return Boolean(candidate.resumeWanted);
       return !elementPaused();
     }
 
@@ -4057,14 +4294,16 @@ const chrome = (() => {
     // element its source, which reads zero until the session has moved it to its start.
     function playbackPosition() {
       const candidate = session;
-      if (candidate?.externalSourceDetected) return lastSeen.time;
+      if (externalSourceDetected) return lastSeen.time;
       const current = Number(video.currentTime) || 0;
-      return current === 0 && candidate && sessionIsCurrent(candidate) && !candidate.playbackActivated ? candidate.startTime : current;
+      // The native element may have advanced during the probe. An explicit retake or
+      // episode start still belongs to the new video, even if the element shows the old one.
+      if (!candidate) return hasInitialTime ? initialTime : current;
+      return current === 0 && sessionIsCurrent(candidate) && !candidate.playbackActivated ? candidate.startTime : current;
     }
 
     function noteViewer() {
-      const candidate = session;
-      if (!candidate || !sessionIsCurrent(candidate) || video.src !== candidate.objectUrl) return;
+      if (destroyed || externalSourceDetected || session?.disposed || !sameSource()) return;
       lastSeen.time = playbackPosition();
       lastSeen.playing = wantsToPlay();
     }
@@ -4144,19 +4383,49 @@ const chrome = (() => {
     }
 
     async function updatePlayinfo(playinfo) {
-      if (destroyed) return;
-      // A refreshed playinfo names a quality of its own; in 自动 the one playing stays. So does
-      // a quality picked by hand that the viewer just left for 自动: the menu goes on showing
-      // it there, and the playinfo's own quality is often a lower one (#69).
-      const next = selectRepresentations(playinfo, preferredQuality, preferredCodec, preferredAudio, autoQuality, preferredQuality ? 0 : Number(selectedVideo?.id) || 0);
+      if (destroyed || externalSourceDetected) return;
       // Bilibili's page and the timed refresh both bring playinfos, and the one that arrives
       // last is not always the newer one. An older one is dropped whole: kept as the current
       // playinfo it would hand its addresses to the next session, after a seek or a quality
       // change, although the running session was protected from them. Every file the two
       // name in common counts, not only the quality that is playing.
       if (playinfo !== currentPlayinfo && namesOlderAddresses(playinfo)) return;
+      // A refreshed playinfo names a quality of its own; in 自动 the one playing stays. So does
+      // a quality picked by hand that the viewer just left for 自动: the menu goes on showing
+      // it there, and the playinfo's own quality is often a lower one (#69).
+      const next = select(playinfo, preferredQuality ? 0 : Number(selectedVideo?.id) || 0);
       currentPlayinfo = playinfo;
+      await commitSelection(next);
+    }
+
+    async function commitSelection(next) {
+      const request = ++selectionRequests;
+      const started = performance.now();
+      // Let Bilibili finish opening its buffers (#29) while we check the target codecs.
+      // A new menu choice or a fresher playinfo can arrive before the first session exists.
+      let settling = !session && nativeSourceSettled(video);
+      selecting = Boolean(next.pending || settling);
+      if (next.pending) await next.pending;
+      if (destroyed || request !== selectionRequests || externalSourceDetected) return;
+      const elapsed = Math.round(performance.now() - started);
+      // The native source may have opened while decodingInfo was pending.
+      if (!session && next.pending && !settling) settling = nativeSourceSettled(video);
+      if (settling) {
+        await settling;
+        if (destroyed || request !== selectionRequests || externalSourceDetected) return;
+        note("waited for Bilibili's source buffers", `${Math.round(performance.now() - started)} ms`);
+      }
+      // A synchronous menu change can also get here before the src observer runs.
+      if (!session && !sameSource()) return;
+      selecting = false;
+      const codec = codecFamily(next.preferred);
+      const reason = codec === preferredCodec ? "preferred" : next.efficient ? "power efficient" : "fallback";
+      if (!session || preferredCodec !== selection.preferredCodec || !sameRepresentation(selection.preferred, next.preferred)) {
+        note("codec choice", `qn ${Number(next.preferred.id) || 0} ${codec} (${reason}, ${elapsed} ms)`);
+      }
+      next.preferredCodec = preferredCodec;
       selection = next;
+      if (!session) return startSession(next.preferred, { ...playbackState(), forceTime: hasInitialTime });
       await applySelection();
     }
 
@@ -4230,6 +4499,7 @@ const chrome = (() => {
       const state = playbackState();
       const time = playbackPosition() || original.currentTime;
       destroyed = true;
+      decodingCache.clear();
       releaseElement();
       clearTimeout(seekTimer);
       eventController.abort();
@@ -4293,17 +4563,7 @@ const chrome = (() => {
       : !original.wasPaused || (original.currentTime < 1 && options.autoplay !== false);
     lastSeen.time = initialTime;
     lastSeen.playing = initialResume;
-    startSession(selectedVideo, {
-      // The native player may already have rendered its first frames before the
-      // accelerated MediaSource is ready. Preserve that exact position: forcing
-      // every handoff below two seconds back to zero produces a visible replay.
-      time: initialTime,
-      forceTime: hasInitialTime,
-      resume: initialResume,
-      volume: original.volume,
-      muted: original.muted,
-      playbackRate: original.playbackRate || 1
-    }).catch((error) => { if (session) fatal(session, error); });
+    commitSelection(selection).catch((error) => { if (session) fatal(session, error); });
 
     return Object.freeze({
       applySettings() { ensureBuffer(); },
@@ -4321,11 +4581,11 @@ const chrome = (() => {
       playableQualities: () => selection.videos.map((item) => ({ id: Number(item.id) || 0, bandwidth: Number(item.bandwidth) || 0 })).filter((item) => item.id),
       video,
       getDebug: () => ({
-        version: "2027.1.1.1",
+        version: "2027.1.1.2",
         architecture: "bilibili-native-ui-progressive-mse-0.8-core",
         quality: qualityLabel(presentedVideo()),
         qualityId: Number(presentedVideo()?.id) || 0,
-        qualitySwitching: Boolean(session?.qualityRequest || session?.videoSplice || session?.qualityBoundary),
+        qualitySwitching: Boolean(selecting || session?.qualityRequest || session?.videoSplice || session?.qualityBoundary),
         // Every quality the playinfo offers, whether this browser plays it or not.
         qualities: [...new Set((selection.dash?.video || []).map((item) => Number(item?.id) || 0).filter(Boolean))].sort((a, b) => b - a),
         // The element's own paused state; video.paused answers for the page (see above).
@@ -4356,6 +4616,7 @@ const chrome = (() => {
         startupBufferSeconds: session?.startupTargetSeconds || 0,
         startupWaitingEvents: session?.startupWaitingEvents || 0,
         bufferAheadLimit: session?.bufferAheadLimit || 0,
+        adaptiveBufferTarget: session && getSettings().adaptiveBuffer === true ? bufferTarget(session) : 0,
         // 二级缓冲: the seconds of video waiting in memory, and the bytes downloaded or on
         // their way and not yet written (see reserveBytes).
         reserve: session?.tracks?.length ? {
@@ -5264,7 +5525,7 @@ const chrome = (() => {
 
   // bridge.js DEFAULTS, the stored settings before anything is changed: Settings marks every
   // value that differs with *. dev/diagnostic-report-test.js checks that the two stay equal.
-  const DEFAULTS = Object.freeze({ enabled: true, liveEnabled: false, episodeEnabled: true, blockInternational: false, bufferAheadSeconds: 45, secondaryBuffer: false, audioAcceleration: true, smoothQualitySwitch: true, autoQualityMax: 0, theme: "auto", concurrency: 8, autoConcurrency: true, takeover: "full", mode: "mainland", customHosts: Object.freeze([]), floatingButton: true, floatingButtonLeft: null, floatingButtonTop: null, guideDone: false });
+  const DEFAULTS = Object.freeze({ enabled: true, liveEnabled: false, episodeEnabled: true, blockInternational: false, bufferAheadSeconds: 45, adaptiveBuffer: false, secondaryBuffer: false, audioAcceleration: true, smoothQualitySwitch: true, autoQualityMax: 0, theme: "auto", concurrency: 8, autoConcurrency: true, takeover: "full", mode: "mainland", customHosts: Object.freeze([]), floatingButton: true, floatingButtonLeft: null, floatingButtonTop: null, guideDone: false });
 
   // English names of Bilibili's quality ids; the player's own labels are Chinese (1080P 60帧).
   const QUALITY_LABELS = Object.freeze({ 127: "8K", 126: "Dolby Vision", 125: "HDR", 120: "4K", 116: "1080P60", 112: "1080P+", 80: "1080P", 74: "720P60", 64: "720P", 32: "480P", 16: "360P", 6: "240P" });
@@ -5802,6 +6063,7 @@ const chrome = (() => {
       ["custom hosts", s ? mark(hosts.length ? hosts.join(", ") : "none", "customHosts") : "n/a"],
       ["threads", !s ? "n/a" : s.autoConcurrency === true ? mark("auto", "autoConcurrency") : s.autoConcurrency === false ? mark(count(s.concurrency), "autoConcurrency", "concurrency") : "n/a"],
       ["buffer ahead", s ? mark(num(s.bufferAheadSeconds) === null ? "n/a" : `${count(s.bufferAheadSeconds)} s`, "bufferAheadSeconds") : "n/a"],
+      ["adaptive buffer", flag("adaptiveBuffer")],
       ["secondary buffer", flag("secondaryBuffer")],
       ["audio acceleration", flag("audioAcceleration")],
       ["smooth switching", flag("smoothQualitySwitch")],
@@ -6145,7 +6407,8 @@ const chrome = (() => {
   const GUIDE_ID = "__bilibili_thread_ripper_guide__";
   // The switches of 高级设置: the control's id, the setting it keeps, and whether that setting
   // is on until someone switches it off.
-  const SWITCHES = [["auto-concurrency", "autoConcurrency", false], ["secondary-buffer", "secondaryBuffer", false],
+  const SWITCHES = [["auto-concurrency", "autoConcurrency", false], ["adaptive-buffer", "adaptiveBuffer", false],
+    ["secondary-buffer", "secondaryBuffer", false],
     ["audio-acceleration", "audioAcceleration", true], ["smooth-quality-switch", "smoothQualitySwitch", true],
     ["episode-enabled", "episodeEnabled", true], ["live-enabled", "liveEnabled", false],
     ["block-international", "blockInternational", false], ["floating-button", "floatingButton", true]];
@@ -6239,7 +6502,7 @@ const chrome = (() => {
         <div class="title">
           <div class="name">
             <h1>线程撕裂者</h1>
-            <span class="version">v2027.1.1.1${SCRIPT_CHANNEL === "canary" ? '<b class="canary">Canary</b>' : ""}</span>
+            <span class="version">v2027.1.1.2${SCRIPT_CHANNEL === "canary" ? '<b class="canary">Canary</b>' : ""}</span>
           </div>
           <a id="github-link" class="github-link" href="${PROJECT_URL}" target="_blank" rel="noopener noreferrer" title="在 GitHub 上查看项目" aria-label="在 GitHub 上查看项目">${GITHUB_ICON}</a>
           <button id="theme" class="theme-toggle" type="button" data-value="auto">${THEME_ICONS}</button>
@@ -6318,7 +6581,7 @@ const chrome = (() => {
           </div>
           <div id="panel-buffer" class="tab-panel" role="tabpanel" aria-labelledby="tab-buffer" data-tab-panel="buffer" hidden>
             <div class="block" data-needs-enabled>
-              <section class="controls buffer-controls list" aria-label="缓冲">${sliderRow("预缓冲时长", "bufferAheadSeconds", "buffer-value", "全接管下往前缓冲多久。\n可能受浏览器 150 MiB 的限制。")}${switchRow("二级缓冲（实验性）", "secondary-buffer", "尝试绕过浏览器的视频缓冲容量限制。")}
+              <section class="controls buffer-controls list" aria-label="缓冲">${sliderRow("预缓冲时长", "bufferAheadSeconds", "buffer-value", "全接管下往前缓冲多久。\n可能受浏览器 150 MiB 的限制。")}${switchRow("按倍速调整预读", "adaptive-buffer", "全接管下，按当前倍速预读约 12 秒能看完的内容，受预缓冲时长限制。\n暂停时只预读约 6 秒视频，保留已有缓冲。")}${switchRow("二级缓冲（实验性）", "secondary-buffer", "尝试绕过浏览器的视频缓冲容量限制。")}
               </section>
             </div>
           </div>
@@ -6636,7 +6899,7 @@ const chrome = (() => {
       timeOrigin: performance.timeOrigin,
       now: performance.now(),
       btr: read("btr", () => ({
-        version: "2027.1.1.1",
+        version: "2027.1.1.2",
         channel: SCRIPT_CHANNEL,
         otherBuild: ["stable", "canary"].includes(otherScript()) ? otherScript() : "",
         scriptManager: document.documentElement?.getAttribute("data-btr-userscript-manager") || "",
@@ -7602,7 +7865,7 @@ const chrome = (() => {
     write("下载速度", speedText(speeds.at(-1) ?? stats.totalSpeedBps));
     draw(rows["下载速度"].part, speeds, 1);
     // The compatibility mode leaves how far to buffer to Bilibili's player.
-    const target = full ? Number(debug.bufferAheadLimit) || Number(settings.bufferAheadSeconds) || 0 : 0;
+    const target = full ? Math.round(debug.adaptiveBufferTarget) || Number(debug.bufferAheadLimit) || Number(settings.bufferAheadSeconds) || 0 : 0;
     write("缓冲", `${Math.round(Number(stats.bufferedAhead) || 0)}${target ? ` / ${target}` : ""} 秒`);
     draw(rows["缓冲"].part, buffers, Math.max(1, target));
     const threads = (stats.threadSpeeds || []).filter((item) => item.state === "active" && item.kind !== "meta");
@@ -7807,7 +8070,7 @@ const chrome = (() => {
 
   const FULL_ARCHITECTURE = "bilibili-native-ui-progressive-mse-0.8-core";
   const stats = {
-    version: "2027.1.1.1",
+    version: "2027.1.1.2",
     architecture: FULL_ARCHITECTURE,
     mode: settings.mode,
     playerState: "waiting",
@@ -9637,6 +9900,8 @@ const chrome = (() => {
         },
         onState(next) {
           if (lifecycle !== playerLifecycle) return;
+          // Codec probing can defer the actual takeover until after the factory returns.
+          if (next.playerState === "loading" && !lockedBuffers.size) suppressNativeSchedulers();
           stats.mode = next.mode || settings.mode;
           stats.playerState = next.playerState || stats.playerState;
           if (next.playerState === "ready" && (takeoverFailureRoute === route || stats.takeoverError?.route === route)) {
@@ -9863,7 +10128,7 @@ const chrome = (() => {
           bans: bans.map((ban) => ({ ...ban }))
         }, null, 1);
       },
-      version: "2027.1.1.1"
+      version: "2027.1.1.2"
     })
   });
   publish();
@@ -10124,7 +10389,7 @@ const chrome = (() => {
 
   // ---- stats for the settings panel ----
   const stats = {
-    version: "2027.1.1.1",
+    version: "2027.1.1.2",
     architecture: "live-segment-ripper",
     mode: "live",
     quality: "直播",
@@ -10620,7 +10885,7 @@ const chrome = (() => {
       },
       getStats,
       getEvents: () => events.map((event) => ({ ...event })),
-      version: "2027.1.1.1"
+      version: "2027.1.1.2"
     })
   });
   publish();
@@ -10678,7 +10943,7 @@ const chrome = (() => {
 
   // ---- stats for the settings panel, in the live module's shape ----
   const stats = {
-    version: "2027.1.1.1",
+    version: "2027.1.1.2",
     architecture: "replay-segment-ripper",
     mode: "live",
     playerState: "waiting",
@@ -11299,7 +11564,7 @@ const chrome = (() => {
       }),
       getStats,
       getEvents: () => events.map((event) => ({ ...event })),
-      version: "2027.1.1.1"
+      version: "2027.1.1.2"
     })
   });
   publish();
@@ -11311,7 +11576,7 @@ const chrome = (() => {
 
   const CHANNEL = "__BILI_RANGE_ACCELERATOR_V1__";
   const THREAD_OPTIONS = Object.freeze([4, 8, 16, 32, 64, 128]);
-  const DEFAULTS = { enabled: true, liveEnabled: false, episodeEnabled: true, blockInternational: false, bufferAheadSeconds: 45, secondaryBuffer: false, audioAcceleration: true, smoothQualitySwitch: true, autoQualityMax: 0, theme: "auto", concurrency: 8, autoConcurrency: true, takeover: "full", mode: "mainland", customHosts: [], floatingButton: true, floatingButtonLeft: null, floatingButtonTop: null, guideDone: false };
+  const DEFAULTS = { enabled: true, liveEnabled: false, episodeEnabled: true, blockInternational: false, bufferAheadSeconds: 45, adaptiveBuffer: false, secondaryBuffer: false, audioAcceleration: true, smoothQualitySwitch: true, autoQualityMax: 0, theme: "auto", concurrency: 8, autoConcurrency: true, takeover: "full", mode: "mainland", customHosts: [], floatingButton: true, floatingButtonLeft: null, floatingButtonTop: null, guideDone: false };
   // Settings of the old ArtPlayer version, of the compatibility modes removed before today's
   // 兼容模式 (that one is `takeover`), the flag of the first-run guide that 0.9.4.2 removed, and
   // 显示错误, the Debug message filters and Debug 模式 itself, now that BTR shows no messages
@@ -11330,6 +11595,7 @@ const chrome = (() => {
       episodeEnabled: input?.episodeEnabled !== false,
       blockInternational: input?.blockInternational === true,
       bufferAheadSeconds: [30, 45, 90, 180].includes(Number(input?.bufferAheadSeconds)) ? Number(input.bufferAheadSeconds) : 45,
+      adaptiveBuffer: input?.adaptiveBuffer === true,
       secondaryBuffer: input?.secondaryBuffer === true,
       audioAcceleration: input?.audioAcceleration !== false,
       smoothQualitySwitch: input?.smoothQualitySwitch !== false,
