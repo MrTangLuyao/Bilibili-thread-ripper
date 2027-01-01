@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili 线程撕裂者 Canary
 // @namespace    https://github.com/MrTangLuyao/Bilibili-thread-ripper
-// @version      2026.12.27.2
+// @version      2027.1.1.1
 // @description  测试版：跟着开发中的最新代码自动更新，可能不稳定。解决海外B站卡顿的最后一个脚本
 // @icon         https://raw.githubusercontent.com/MrTangLuyao/Bilibili-thread-ripper/main/icons/icon-128.png
 // @author       MrTangLuyao
@@ -291,24 +291,50 @@ const chrome = (() => {
   function createRangeCache(limitBytes) {
     const limit = Math.max(0, Number(limitBytes) || 0);
     const files = new Map();
-    let size = 0, clock = 0;
+    // Set iteration is LRU order. Pieces touched together enter in byte order.
+    const lru = new Set();
+    let size = 0;
     function drop(key) {
       const file = files.get(key);
       if (!file) return;
-      for (const piece of file.pieces) size -= piece.bytes.byteLength;
+      for (const piece of file.pieces) {
+        size -= piece.bytes.byteLength;
+        lru.delete(piece);
+      }
       files.delete(key);
     }
+    // Non-overlapping pieces are sorted by both start and end.
+    function firstAt(pieces, start) {
+      let low = 0, high = pieces.length;
+      while (low < high) {
+        const mid = Math.floor((low + high) / 2);
+        if (pieces[mid].end < start) low = mid + 1;
+        else high = mid;
+      }
+      return low;
+    }
     function evict() {
-      while (size > limit) {
-        let oldest = null, owner = null;
-        for (const [key, file] of files) {
-          for (const piece of file.pieces) if (!oldest || piece.used < oldest.used) { oldest = piece; owner = key; }
+      if (size <= limit) return;
+      let affected = null;
+      for (const piece of lru) {
+        lru.delete(piece);
+        size -= piece.bytes.byteLength;
+        // At steady state a new segment often displaces just one old segment.
+        if (!affected && size <= limit) {
+          const pieces = files.get(piece.key).pieces;
+          pieces.splice(firstAt(pieces, piece.start), 1);
+          if (!pieces.length) files.delete(piece.key);
+          return;
         }
-        if (!oldest) return;
-        const file = files.get(owner);
-        file.pieces.splice(file.pieces.indexOf(oldest), 1);
-        size -= oldest.bytes.byteLength;
-        if (!file.pieces.length) files.delete(owner);
+        if (!affected) affected = new Set();
+        affected.add(piece.key);
+        if (size <= limit) break;
+      }
+      // Compact each affected file once, even when a large put displaced many pieces.
+      for (const key of affected) {
+        const file = files.get(key);
+        file.pieces = file.pieces.filter(piece => lru.has(piece));
+        if (!file.pieces.length) files.delete(key);
       }
     }
     return {
@@ -316,20 +342,34 @@ const chrome = (() => {
       get(key, start, end) {
         const file = files.get(key);
         if (!file || !(end >= start) || end >= file.total) return null;
-        const output = new Uint8Array(end - start + 1), used = [];
-        let at = start;
-        for (const piece of file.pieces) {
-          if (piece.end < at) continue;
-          if (piece.start > at) return null;
-          const to = Math.min(piece.end, end);
-          output.set(piece.bytes.subarray(at - piece.start, to - piece.start + 1), at - start);
-          used.push(piece);
-          at = to + 1;
-          if (at > end) break;
+        const pieces = file.pieces;
+        const first = firstAt(pieces, start);
+        // Check coverage before allocating or changing recency, even for a late gap.
+        if (first === pieces.length || pieces[first].start > start) return null;
+        const hit = pieces[first];
+        if (hit.start === start && hit.end === end) {
+          // A typed-array copy owns its buffer even when the caller transfers it.
+          const bytes = new Uint8Array(hit.bytes);
+          lru.delete(hit);
+          lru.add(hit);
+          return { bytes, total: file.total };
         }
-        if (at <= end) return null;
-        clock += 1;
-        for (const piece of used) piece.used = clock;
+        let last = first;
+        while (pieces[last].end < end) {
+          if (!pieces[last + 1] || pieces[last + 1].start !== pieces[last].end + 1) return null;
+          last += 1;
+        }
+        const output = new Uint8Array(end - start + 1);
+        for (let i = first; i <= last; i += 1) {
+          const piece = pieces[i];
+          const from = Math.max(start, piece.start);
+          const to = Math.min(end, piece.end);
+          const bytes = from === piece.start && to === piece.end
+            ? piece.bytes : piece.bytes.subarray(from - piece.start, to - piece.start + 1);
+          output.set(bytes, from - start);
+          lru.delete(piece);
+          lru.add(piece);
+        }
         return { bytes: output, total: file.total };
       },
       put(key, start, bytes, total) {
@@ -339,11 +379,13 @@ const chrome = (() => {
         // Another length is another file: what was kept of the old one is no use.
         if (file && file.total !== total) { drop(key); file = null; }
         if (!file) { file = { total, pieces: [] }; files.set(key, file); }
-        clock += 1;
+        const pieces = file.pieces;
+        const first = !pieces.length || pieces[pieces.length - 1].end < start
+          ? pieces.length : firstAt(pieces, start);
         const gaps = [];
         let at = start;
-        for (const piece of file.pieces) {
-          if (piece.end < at) continue;
+        for (let i = first; i < pieces.length; i += 1) {
+          const piece = pieces[i];
           if (piece.start > end) break;
           if (piece.start > at) gaps.push([at, piece.start - 1]);
           at = Math.max(at, piece.end + 1);
@@ -351,13 +393,18 @@ const chrome = (() => {
         }
         if (at <= end) gaps.push([at, end]);
         for (const [from, to] of gaps) {
-          file.pieces.push({ start: from, end: to, bytes: bytes.slice(from - start, to - start + 1), used: clock });
+          const piece = { key, start: from, end: to, bytes: bytes.slice(from - start, to - start + 1) };
+          // A single gap needs one insertion. Several gaps are
+          // appended in byte order and sorted together to avoid repeated splices.
+          if (gaps.length === 1 && first < pieces.length) pieces.splice(firstAt(pieces, from), 0, piece);
+          else pieces.push(piece);
+          lru.add(piece);
           size += to - from + 1;
         }
-        file.pieces.sort((a, b) => a.start - b.start);
+        if (gaps.length > 1) pieces.sort((a, b) => a.start - b.start);
         evict();
       },
-      clear() { files.clear(); size = 0; },
+      clear() { files.clear(); lru.clear(); size = 0; },
       get size() { return size; }
     };
   }
@@ -1612,10 +1659,10 @@ const chrome = (() => {
       if (!response.body?.getReader) {
         const bytes = new Uint8Array(await response.arrayBuffer());
         received.bytes += bytes.byteLength;
-        received.chunks?.push(bytes);
+        received.chunks.push(bytes);
         if (settings.autoConcurrency) autoConcurrency.activity();
         report({ phase: "progress", id: transferId, bytes: bytes.byteLength });
-        return bytes;
+        return;
       }
       const reader = response.body.getReader();
       // Do not rely on fetch implementations to unblock read() after abort. A
@@ -1623,12 +1670,11 @@ const chrome = (() => {
       const cancelReader = () => { reader.cancel(controller.signal.reason).catch(() => {}); };
       controller.signal.addEventListener("abort", cancelReader, { once: true });
       if (controller.signal.aborted) cancelReader();
-      const chunks = [];
-      let total = 0;
       let stallTimer = null;
+      const stalled = () => controller.abort(new DOMException("CDN 子块停止传输", "TimeoutError"));
       const armStall = () => {
         clearTimeout(stallTimer);
-        stallTimer = setTimeout(() => controller.abort(new DOMException("CDN 子块停止传输", "TimeoutError")), settings.stallTimeoutMs);
+        stallTimer = setTimeout(stalled, settings.stallTimeoutMs);
       };
       armStall();
       try {
@@ -1638,12 +1684,10 @@ const chrome = (() => {
           if (done) break;
           armStall();
           const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
-          chunks.push(chunk);
-          total += chunk.byteLength;
           received.bytes += chunk.byteLength;
           // The recorder keeps what a failed attempt already received, so a retry or a
           // hedge copy can ask only for the missing tail.
-          received.chunks?.push(chunk);
+          received.chunks.push(chunk);
           if (settings.autoConcurrency) autoConcurrency.activity();
           report({ phase: "progress", id: transferId, bytes: chunk.byteLength });
         }
@@ -1652,13 +1696,6 @@ const chrome = (() => {
         controller.signal.removeEventListener("abort", cancelReader);
         reader.releaseLock?.();
       }
-      const bytes = new Uint8Array(total);
-      let offset = 0;
-      for (const chunk of chunks) {
-        bytes.set(chunk, offset);
-        offset += chunk.byteLength;
-      }
-      return bytes;
     }
 
     // begin: called once the request has its connection slot, and returns what to ask for.
@@ -1670,7 +1707,7 @@ const chrome = (() => {
       const deadlineAt = deadline ? deadline() : Infinity;
       const release = await semaphore.acquire(signal, priority, deadlineAt, queueClass,
         queueClass === QUEUE_ORDINARY && Number.isFinite(deadlineAt), deadline);
-      let received = { bytes: 0, chunks: [] };
+      let received;
       if (begin) {
         try {
           const plan = begin();
@@ -1680,6 +1717,8 @@ const chrome = (() => {
           release();
           throw error;
         }
+      } else {
+        received = { bytes: 0, chunks: [] };
       }
       const controller = new AbortController();
       const cancel = () => controller.abort(abortError(signal?.reason));
@@ -1692,10 +1731,14 @@ const chrome = (() => {
         const elapsedMs = Math.max(1, performance.now() - startedAt);
         const bps = received.bytes * 1000 / elapsedMs;
         const remaining = Math.max(0, piece.length - received.bytes);
-        const payload = { ...event, receivedBytes: received.bytes, totalBytes: piece.length,
-          bps, etaMs: bps > 0 ? Math.round(remaining * 1000 / bps) : null };
-        observeProgress?.({ ...payload, elapsedMs });
-        return onTransfer(payload);
+        // Each call owns a fresh event. The internal observer only reads it,
+        // before handing it to the public callback, which may retain it.
+        event.receivedBytes = received.bytes;
+        event.totalBytes = piece.length;
+        event.bps = bps;
+        event.etaMs = bps > 0 ? Math.round(remaining * 1000 / bps) : null;
+        observeProgress?.(event);
+        return onTransfer(event);
       };
       const transferId = report({ phase: "start", kind, totalBytes: piece.length, url,
         deadlineAt: Number.isFinite(deadlineAt) ? deadlineAt : null });
@@ -1717,14 +1760,14 @@ const chrome = (() => {
           // The status tells a refused signed address (4xx) apart from a node that is down.
           throw Object.assign(new Error(`Range 校验失败：HTTP ${response.status}`), { status: response.status });
         }
-        const bytes = await readBody(response, controller, transferId, settings, received, report);
-        if (bytes.byteLength !== piece.length) throw new Error(`子块长度不符：${bytes.byteLength}/${piece.length}`);
+        await readBody(response, controller, transferId, settings, received, report);
+        if (received.bytes !== piece.length) throw new Error(`子块长度不符：${received.bytes}/${piece.length}`);
         const elapsedMs = Math.max(1, performance.now() - startedAt);
-        recordMeter(bytes.byteLength, elapsedMs);
+        recordMeter(received.bytes, elapsedMs);
         // The node answered either way; only a large enough transfer says how fast it is.
-        resolver.success(url, bytes.byteLength >= SPEED_SAMPLE_MIN_BYTES ? bytes.byteLength * 1000 / elapsedMs : 0);
+        resolver.success(url, received.bytes >= SPEED_SAMPLE_MIN_BYTES ? received.bytes * 1000 / elapsedMs : 0);
         report({ phase: "done", id: transferId });
-        return { bytes, total: contentRange.total, url };
+        return { chunks: received.chunks, total: contentRange.total, url };
       } catch (error) {
         const canceled = error?.name === "AbortError";
         // A copy that lost the race was cut off, not broken, and what it had received by then
@@ -1819,15 +1862,16 @@ const chrome = (() => {
       const keepProgress = (base, recorder) => {
         const bytes = (base?.bytes || 0) + recorder.bytes;
         if (bytes > (prefix?.bytes || 0) && bytes < piece.length) {
-          prefix = { bytes, chunks: base ? [...base.chunks, ...recorder.chunks] : recorder.chunks.slice() };
+          prefix = { bytes, chunks: base ? base.chunks.concat(recorder.chunks) : recorder.chunks };
         }
       };
       const liveProgress = (context) => {
         if (!context) return null;
-        const chunks = context.recorder.chunks.slice();
-        let bytes = context.base?.bytes || 0;
-        for (const chunk of chunks) bytes += chunk.byteLength;
-        return { bytes, chunks: context.base ? [...context.base.chunks, ...chunks] : chunks };
+        // Snapshot the references only. The first copy may still append chunks.
+        const { base, recorder } = context;
+        const bytes = (base?.bytes || 0) + recorder.bytes;
+        if (bytes < RESUME_MIN_BYTES) return null;
+        return { bytes, chunks: base ? base.chunks.concat(recorder.chunks) : recorder.chunks.slice() };
       };
 
       // Failing a piece ends acceleration for the whole video, and the list can be as short as
@@ -1930,7 +1974,7 @@ const chrome = (() => {
               base = prefix && prefix.bytes >= RESUME_MIN_BYTES ? prefix : null;
               if (pairIndex) {
                 const live = liveProgress(contexts[0]);
-                if (live && live.bytes >= RESUME_MIN_BYTES && live.bytes > (base?.bytes || 0)) base = live;
+                if (live && live.bytes > (base?.bytes || 0)) base = live;
               }
               if (base && base.bytes >= piece.length) base = null;
               const startedAt = performance.now();
@@ -1946,9 +1990,8 @@ const chrome = (() => {
               const result = await attempt(piece, url, controllers[pairIndex].signal, kind, resolver,
                 priority + (pairIndex ? 20 : 0), begin, deadline, pairIndex ? null : observeFirst,
                 probe ? QUEUE_CRITICAL : startup ? QUEUE_STARTUP : QUEUE_ORDINARY);
-              return base
-                ? { bytes: core.concatChunks([...base.chunks, result.bytes], piece.length), total: result.total, url: result.url }
-                : result;
+              if (base) result.chunks = base.chunks.concat(result.chunks);
+              return result;
             } catch (error) {
               keepProgress(base, recorder);
               if (!pairIndex) firstFailed();
@@ -2093,6 +2136,13 @@ const chrome = (() => {
       return primary ? [primary, ...urls.filter((url) => url !== primary)] : urls;
     }
 
+    // Release the input chunks before waiting for the consumer (e.g. SourceBuffer).
+    function takeBytes(result, length) {
+      const bytes = core.concatChunks(result.chunks, length);
+      result.chunks = null;
+      return bytes;
+    }
+
     // Hands the finished pieces to onOrderedChunk in order: each one as soon as every piece
     // before it has been handed over. done() waits for what has been handed over so far.
     function orderedDelivery(pieces, onOrderedChunk) {
@@ -2106,7 +2156,7 @@ const chrome = (() => {
             while (ordered[next]) {
               const item = ordered[next];
               ordered[next] = null;
-              await onOrderedChunk(item.bytes, pieces[next], item.total);
+              await onOrderedChunk(takeBytes(item, pieces[next].length), pieces[next], item.total);
               next += 1;
             }
           });
@@ -2136,7 +2186,7 @@ const chrome = (() => {
         try {
           const winner = await startupAttempt(piece, candidates, resolver, options);
           return {
-            bytes: winner.bytes,
+            bytes: takeBytes(winner, piece.length),
             pieceCount: 1,
             total: winner.total || null,
             hosts: [new URL(winner.url).hostname]
@@ -2171,7 +2221,7 @@ const chrome = (() => {
         220,
         options.deadline
       );
-      await options.onOrderedChunk(headResult.bytes, head, headResult.total);
+      await options.onOrderedChunk(takeBytes(headResult, head.length), head, headResult.total);
       if (head.end >= range.end) {
         options.onStartupScheduled?.();
         return {
@@ -2220,7 +2270,7 @@ const chrome = (() => {
           earlyHedge
         );
         await delivery.add(orderedIndex, result);
-        return result;
+        return { total: result.total, url: result.url };
       });
       options.onStartupScheduled?.();
       const results = await Promise.all(pendingPieces);
@@ -2274,7 +2324,9 @@ const chrome = (() => {
       const primaries = parallel ? assignPrimaries(preferredUrls, resolver, pieces.length) : [];
       const earlyHedge = createEarlyHedge(rescueReserve);
       const progressive = typeof options.onOrderedChunk === "function";
-      const delivery = orderedDelivery(pieces, options.onOrderedChunk);
+      const direct = !progressive && range.end - range.start + 1 === range.length;
+      const delivery = progressive ? orderedDelivery(pieces, options.onOrderedChunk) : null;
+      let output = null;
       const results = await Promise.all(pieces.map(async (piece) => {
         const result = await downloadPiece(
           piece,
@@ -2287,14 +2339,29 @@ const chrome = (() => {
           deadline,
           earlyHedge
         );
-        if (progressive) await delivery.add(piece.index, result);
-        return result;
+        if (progressive) {
+          await delivery.add(piece.index, result);
+        } else if (!direct) {
+          // Preserve concatChunks validation after all transfers and total checks.
+          return { bytes: takeBytes(result, piece.length), total: result.total, url: result.url };
+        } else {
+          // Only winners write to the range. A late hedge cannot overwrite a
+          // completed piece. Copy the prefix and tail directly to their final offsets.
+          if (!output) output = new Uint8Array(range.length);
+          let offset = piece.start - range.start;
+          for (const chunk of result.chunks) {
+            output.set(chunk, offset);
+            offset += chunk.byteLength;
+          }
+          if (offset !== piece.end - range.start + 1) throw new Error("子块长度不符");
+        }
+        return { total: result.total, url: result.url };
       }));
       if (progressive) await delivery.done();
       const totals = results.map((item) => item.total).filter(Number.isSafeInteger);
       if (totals.length && totals.some((value) => value !== totals[0])) throw new Error("不同 CDN 返回的文件总长度不一致");
       return {
-        bytes: progressive ? null : core.concatChunks(results.map((item) => item.bytes), range.length),
+        bytes: progressive || direct ? output : core.concatChunks(results.map((item) => item.bytes), range.length),
         byteLength: range.length,
         pieceCount: pieces.length,
         streamed: progressive,
@@ -4254,7 +4321,7 @@ const chrome = (() => {
       playableQualities: () => selection.videos.map((item) => ({ id: Number(item.id) || 0, bandwidth: Number(item.bandwidth) || 0 })).filter((item) => item.id),
       video,
       getDebug: () => ({
-        version: "2026.12.27.2",
+        version: "2027.1.1.1",
         architecture: "bilibili-native-ui-progressive-mse-0.8-core",
         quality: qualityLabel(presentedVideo()),
         qualityId: Number(presentedVideo()?.id) || 0,
@@ -6172,7 +6239,7 @@ const chrome = (() => {
         <div class="title">
           <div class="name">
             <h1>线程撕裂者</h1>
-            <span class="version">v2026.12.27.2${SCRIPT_CHANNEL === "canary" ? '<b class="canary">Canary</b>' : ""}</span>
+            <span class="version">v2027.1.1.1${SCRIPT_CHANNEL === "canary" ? '<b class="canary">Canary</b>' : ""}</span>
           </div>
           <a id="github-link" class="github-link" href="${PROJECT_URL}" target="_blank" rel="noopener noreferrer" title="在 GitHub 上查看项目" aria-label="在 GitHub 上查看项目">${GITHUB_ICON}</a>
           <button id="theme" class="theme-toggle" type="button" data-value="auto">${THEME_ICONS}</button>
@@ -6569,7 +6636,7 @@ const chrome = (() => {
       timeOrigin: performance.timeOrigin,
       now: performance.now(),
       btr: read("btr", () => ({
-        version: "2026.12.27.2",
+        version: "2027.1.1.1",
         channel: SCRIPT_CHANNEL,
         otherBuild: ["stable", "canary"].includes(otherScript()) ? otherScript() : "",
         scriptManager: document.documentElement?.getAttribute("data-btr-userscript-manager") || "",
@@ -7740,7 +7807,7 @@ const chrome = (() => {
 
   const FULL_ARCHITECTURE = "bilibili-native-ui-progressive-mse-0.8-core";
   const stats = {
-    version: "2026.12.27.2",
+    version: "2027.1.1.1",
     architecture: FULL_ARCHITECTURE,
     mode: settings.mode,
     playerState: "waiting",
@@ -9796,7 +9863,7 @@ const chrome = (() => {
           bans: bans.map((ban) => ({ ...ban }))
         }, null, 1);
       },
-      version: "2026.12.27.2"
+      version: "2027.1.1.1"
     })
   });
   publish();
@@ -10057,7 +10124,7 @@ const chrome = (() => {
 
   // ---- stats for the settings panel ----
   const stats = {
-    version: "2026.12.27.2",
+    version: "2027.1.1.1",
     architecture: "live-segment-ripper",
     mode: "live",
     quality: "直播",
@@ -10553,7 +10620,7 @@ const chrome = (() => {
       },
       getStats,
       getEvents: () => events.map((event) => ({ ...event })),
-      version: "2026.12.27.2"
+      version: "2027.1.1.1"
     })
   });
   publish();
@@ -10611,7 +10678,7 @@ const chrome = (() => {
 
   // ---- stats for the settings panel, in the live module's shape ----
   const stats = {
-    version: "2026.12.27.2",
+    version: "2027.1.1.1",
     architecture: "replay-segment-ripper",
     mode: "live",
     playerState: "waiting",
@@ -11232,7 +11299,7 @@ const chrome = (() => {
       }),
       getStats,
       getEvents: () => events.map((event) => ({ ...event })),
-      version: "2026.12.27.2"
+      version: "2027.1.1.1"
     })
   });
   publish();
