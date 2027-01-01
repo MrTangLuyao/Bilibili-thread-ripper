@@ -17,6 +17,14 @@
   const HEDGE_SLACK_MS = 1500;
   const HEDGE_PACE = 0.6;
   const HEDGE_FASTER = 1.5;
+  // A first copy that goes quiet midway is copied before the usual hedge delay once playback
+  // could not wait for a later copy: RESCUE_SPARE_MS is left over then. RESCUE_QUIET_MS is the
+  // shortest silence that counts. A node whose pauses were seen to pass is given longer, up to
+  // RESCUE_QUIET_MAX_MS, for RESCUE_MEMORY_MS.
+  const RESCUE_SPARE_MS = 250;
+  const RESCUE_QUIET_MS = 150;
+  const RESCUE_QUIET_MAX_MS = 600;
+  const RESCUE_MEMORY_MS = 30000;
   // Queue classes, served in this order: the startup probe and init/index, then startup
   // pieces, then everything else. A class never waits behind a lower one.
   const QUEUE_CRITICAL = 0, QUEUE_STARTUP = 1, QUEUE_ORDINARY = 2;
@@ -503,6 +511,14 @@
           if (this.staleRemaining <= 0) return false;
           this.staleRemaining -= 1;
           return true;
+        },
+        // For a piece whose copies have all gone quiet. Counted apart: late pieces, which are
+        // many at the start of playback, would have used up the others by then.
+        reserveRemaining: Math.max(1, limit),
+        claimReserve() {
+          if (this.reserveRemaining <= 0) return false;
+          this.reserveRemaining -= 1;
+          return true;
         }
       };
     }
@@ -550,6 +566,46 @@
       }
     }
 
+    const hostOf = (url) => {
+      try { return new URL(url).host; } catch (_error) { return url; }
+    };
+    // The transfers under way that have received something, and when each last did. Silence on
+    // more than one node at once is the line, and one more request would only wait as well.
+    const receiving = new Map();
+    function lineQuiet(now) {
+      const hosts = new Set();
+      for (const transfer of receiving.values()) {
+        if (now - transfer.at < 100) return false;
+        hosts.add(transfer.host);
+      }
+      return hosts.size > 1;
+    }
+    // How long a node's latest pauses lasted when they passed by themselves.
+    const pauses = new Map();
+    function pausePassed(host, ms) {
+      const known = pauses.get(host), at = performance.now();
+      pauses.set(host, { ms: known && at - known.at < RESCUE_MEMORY_MS ? Math.max(ms, known.ms * 0.8) : ms, at });
+    }
+    function quietLimit(host) {
+      const known = pauses.get(host);
+      if (!known || performance.now() - known.at >= RESCUE_MEMORY_MS) return RESCUE_QUIET_MS;
+      return Math.min(RESCUE_QUIET_MAX_MS, Math.max(RESCUE_QUIET_MS, known.ms * 1.5));
+    }
+    function quietMs(copy, now) {
+      if (copy.recorder.bytes !== copy.seenBytes) {
+        copy.seenBytes = copy.recorder.bytes;
+        copy.seenAt = now;
+      }
+      return now - copy.seenAt;
+    }
+    function stuckMidway(first, host, deadlineAt) {
+      const now = performance.now(), quiet = quietMs(first, now);
+      return first.seenBytes >= RESUME_MIN_BYTES && first.seenBytes < first.length
+        && now - first.startedAt >= 250 && quiet >= quietLimit(host)
+        && deadlineAt - now < (meter.pieceMs || RESCUE_SPARE_MS) + RESCUE_SPARE_MS
+        && !lineQuiet(now);
+    }
+
     // begin: called once the request has its connection slot, and returns what to ask for.
     // A copy that waited in the queue resumes from what the first copy has received by then,
     // not from what it had when the copy was queued.
@@ -579,7 +635,13 @@
       const firstByteTimer = setTimeout(() => controller.abort(new DOMException("CDN 首字节超时", "TimeoutError")), settings.firstByteTimeoutMs);
       const totalTimer = setTimeout(() => controller.abort(new DOMException("CDN 子块总耗时超限", "TimeoutError")), settings.attemptTimeoutMs);
       const startedAt = performance.now();
+      const host = hostOf(url);
       const report = event => {
+        if (event.phase === "progress") {
+          const at = performance.now(), last = receiving.get(received)?.at;
+          if (at - last >= RESCUE_QUIET_MS) pausePassed(host, at - last);
+          receiving.set(received, { host, at });
+        }
         const elapsedMs = Math.max(1, performance.now() - startedAt);
         const bps = received.bytes * 1000 / elapsedMs;
         const remaining = Math.max(0, piece.length - received.bytes);
@@ -640,6 +702,7 @@
       } finally {
         clearTimeout(firstByteTimer);
         clearTimeout(totalTimer);
+        receiving.delete(received);
         // Invalid headers can reject before readBody obtains a reader. Stop that
         // response too, otherwise it keeps downloading after releasing the slot.
         controller.abort();
@@ -719,10 +782,11 @@
       };
       const liveProgress = (context) => {
         if (!context) return null;
-        // Snapshot the references only. The first copy may still append chunks.
+        // Snapshot only a usable prefix. A copy still waiting for EOF with every
+        // byte received must not displace a shorter prefix that we can resume.
         const { base, recorder } = context;
         const bytes = (base?.bytes || 0) + recorder.bytes;
-        if (bytes < RESUME_MIN_BYTES) return null;
+        if (bytes < RESUME_MIN_BYTES || bytes >= piece.length) return null;
         return { bytes, chunks: base ? base.chunks.concat(recorder.chunks) : recorder.chunks.slice() };
       };
 
@@ -743,7 +807,8 @@
           // A node banned while this piece was waiting is skipped, unless only banned nodes are left.
           const untried = candidates.filter((url) => !tried.has(url));
           const open = untried.filter(allowed);
-          const pair = (open.length ? open : untried).slice(0, batchWidth);
+          // A third copy can leave just one attempt in this round.
+          const pair = (open.length ? open : untried).slice(0, Math.min(batchWidth, limit - tried.size));
           if (!pair.length) break;
           pair.forEach((url) => tried.add(url));
           const controllers = pair.map(() => new AbortController());
@@ -777,8 +842,8 @@
             }
           };
           const contexts = [];
-          const attempts = pair.map((url, pairIndex) => (async () => {
-            if (pairIndex) await new Promise((resolve, reject) => {
+          const copy = async (url, pairIndex, waits = pairIndex > 0) => {
+            if (waits) await new Promise((resolve, reject) => {
               let timer = null, settled = false, earlyClaimed = false;
               const finish = (operation) => {
                 if (settled) return;
@@ -799,6 +864,8 @@
               const check = () => {
                 if (settled) return;
                 if (contexts[0] && hedgeDue(contexts[0], delay, deadlineNow(), copyBps(), earlyHedge)) return finish(resolve);
+                if (contexts[0] && kind === "video" && stuckMidway(contexts[0], hostOf(pair[0]), deadlineNow())
+                  && earlyHedge?.claimProgress?.()) return finish(resolve);
                 timer = setTimeout(check, 50);
               };
               if (hasDeadline && !probe) timer = setTimeout(check, 0);
@@ -824,11 +891,10 @@
             const begin = () => {
               if (!pairIndex) firstStartedAt = performance.now();
               base = prefix && prefix.bytes >= RESUME_MIN_BYTES ? prefix : null;
-              if (pairIndex) {
-                const live = liveProgress(contexts[0]);
+              for (let i = 0; i < pairIndex; i += 1) {
+                const live = liveProgress(contexts[i]);
                 if (live && live.bytes > (base?.bytes || 0)) base = live;
               }
-              if (base && base.bytes >= piece.length) base = null;
               const startedAt = performance.now();
               contexts[pairIndex] = { base, recorder, startedAt, seenBytes: 0, seenAt: startedAt, length: piece.length - (base?.bytes || 0) };
               return {
@@ -852,7 +918,33 @@
               }
               throw error;
             }
-          })());
+          };
+          const attempts = pair.map((url, pairIndex) => copy(url, pairIndex));
+          // The second copy has nobody watching it. When it is quiet too, or was left alone by a
+          // first copy that failed, one more node is asked instead of waiting out the stall timeout.
+          let reserveSent = false;
+          if (hasDeadline && !probe && pair.length === 2 && tried.size < limit) {
+            const ended = new Set(), reserve = new AbortController();
+            controllers.push(reserve);
+            attempts.forEach((attempt, index) => attempt.catch(() => {
+              ended.add(index);
+              // Both failed: on to the next two nodes at once.
+              if (ended.size === 2 && !reserveSent) reserve.abort(abortError());
+            }));
+            attempts.push((async () => {
+              while (true) {
+                await pause(50, reserve.signal);
+                const now = performance.now(), delay = hedgeDelayMs(settings);
+                const running = [0, 1].filter((index) => !ended.has(index));
+                if (!running.every((index) => contexts[index] && quietMs(contexts[index], now) >= delay)) continue;
+                const url = candidates.find((other) => !tried.has(other) && allowed(other));
+                if (!url || !earlyHedge?.claimReserve?.()) continue;
+                tried.add(url);
+                reserveSent = true;
+                return copy(url, 2, false);
+              }
+            })());
+          }
           try {
             const winner = await Promise.any(attempts);
             // Only a delayed rescue that beats a still silent primary counts. Startup
@@ -865,7 +957,9 @@
             if (settings.autoConcurrency) autoConcurrency.delivered(piece.length);
             return winner;
           } catch (aggregate) {
-            lastError = aggregate?.errors?.at?.(-1) || aggregate;
+            // Promise.any lists errors in input order. An unused standby timer is
+            // canceled internally and must not mask the last real request's status.
+            lastError = aggregate?.errors?.[reserveSent ? pair.length : pair.length - 1] || aggregate;
             if (signal?.aborted) throw abortError(signal.reason);
           } finally {
             signal?.removeEventListener("abort", cancelAll);
