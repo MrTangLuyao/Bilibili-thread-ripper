@@ -10,6 +10,8 @@
   const STARTUP_BUFFER_MIN_SECONDS = 2.5;
   const STARTUP_BUFFER_MAX_SECONDS = 10;
   const STARTUP_RECOVERY_SECONDS = 6;
+  const ADAPTIVE_WATCH_SECONDS = 12;
+  const ADAPTIVE_MIN_SECONDS = 6;
   const NATIVE_UI_BUFFER_SECONDS = 10;
   const NATIVE_UI_WAIT_MS = 45000;
   const STARTUP_PROTECTION_MS = 20000;
@@ -827,6 +829,10 @@
       if (candidate.startupPrefetchLaunched || !sessionIsCurrent(candidate) || !candidate.tracks.length) return;
       if (!candidate.tracks.every((track) => track.startupScheduled)) return;
       candidate.startupPrefetchLaunched = true;
+      // A long first segment can already cover the whole target, especially when paused.
+      const prefetchEnd = getSettings().adaptiveBuffer === true
+        ? (Number(video.currentTime) || candidate.startTime) + aheadTarget(candidate, true)
+        : Infinity;
       for (const track of candidate.tracks) {
         const index = track.startupIndex + 1;
         track.followupScheduled = true;
@@ -834,39 +840,42 @@
         // taken over this one. It owns the next segment even during an asynchronous append.
         if (track.started || track.prefetches.has(index)) continue;
         const segment = track.sidx.segments[index];
-        if (segment) track.prefetches.set(index, segmentDownload(candidate, track, segment, index, {
+        if (segment && segment.startTime < prefetchEnd) track.prefetches.set(index, segmentDownload(candidate, track, segment, index, {
           priority: 70
         }));
       }
       ensureBuffer(candidate);
     }
 
-    // How far ahead this session may buffer: the setting, brought down each time the
-    // browser's own buffer quota was hit, and to ten seconds while Bilibili's controls load.
-    function aheadTarget(candidate) {
+    // Use viewing time while playing. A pause to wait for data still counts as playing.
+    function adaptiveSeconds() {
+      if (!wantsToPlay()) return ADAPTIVE_MIN_SECONDS;
+      const rate = Math.abs(Number(video.playbackRate) || 1);
+      return Math.max(ADAPTIVE_MIN_SECONDS, rate * ADAPTIVE_WATCH_SECONDS);
+    }
+
+    function aheadTarget(candidate, includeReserve = false) {
       // Controls and thumbnails still need bandwidth while the native UI loads (#28).
       // Keep enough media for startup without filling the whole forward window yet.
       // Stop checking once ready, and stop waiting after NATIVE_UI_WAIT_MS: an upstream
       // layout change cannot cap buffering forever.
       if (!nativeUiReady) nativeUiReady = performance.now() >= uiWaitUntil || Boolean(options.isNativeUiReady());
       uiBufferLimit = nativeUiReady ? 0 : NATIVE_UI_BUFFER_SECONDS;
-      return Math.min(core.normalizeSettings(getSettings()).bufferAheadSeconds, candidate.bufferAheadLimit || Infinity, uiBufferLimit || Infinity);
+      return bufferTarget(candidate, includeReserve);
+    }
+
+    function bufferTarget(candidate, includeReserve = false) {
+      const settings = core.normalizeSettings(getSettings());
+      const goal = Math.min(settings.bufferAheadSeconds, uiBufferLimit || Infinity,
+        settings.adaptiveBuffer ? adaptiveSeconds() : Infinity);
+      // 二级缓冲 may go beyond the browser's quota, up to the same prefetch goal.
+      return includeReserve && settings.secondaryBuffer ? goal : Math.min(goal, candidate.bufferAheadLimit || Infinity);
     }
 
     // The buffer a start or a recovery waits for must be one the tracks can still reach: with
     // the limit brought down to eight seconds, waiting for ten would never end.
     function reachableSeconds(candidate, seconds) {
       return Math.min(seconds, Math.max(0.5, aheadTarget(candidate) - 2));
-    }
-
-    // 二级缓冲: once the browser's buffer holds what it can, further segments are downloaded up
-    // to the whole 预缓冲时长 and wait in memory, written as playback makes room. Without it
-    // the downloads stop where the buffer does, as they always did.
-    function downloadTarget(candidate) {
-      const settings = core.normalizeSettings(getSettings());
-      // Called in either case: it also refreshes uiBufferLimit, read below.
-      const buffer = aheadTarget(candidate);
-      return settings.secondaryBuffer ? Math.min(settings.bufferAheadSeconds, uiBufferLimit || Infinity) : buffer;
     }
 
     // Bytes of the segments downloaded or on their way and not yet written, both tracks, the
@@ -896,7 +905,7 @@
     }
 
     function scheduleReserve(candidate, track, current) {
-      const target = downloadTarget(candidate);
+      const target = aheadTarget(candidate, true);
       const limit = reserveLimitBytes();
       // A few at a time, like the window that fills the buffer, behind its segments.
       let onTheirWay = 0;
@@ -923,6 +932,9 @@
       track.filling = signal;
       try {
         while (sessionIsCurrent(candidate) && !signal.aborted) {
+          // Until the seek settles, the playhead may have moved but nextIndex still
+          // points to the old position. Avoid prefetching there during a drag.
+          if (seekTimer && candidate.playbackActivated && core.normalizeSettings(getSettings()).adaptiveBuffer) break;
           const current = Number(video.currentTime) || candidate.startTime;
           skipBuffered(track);
           if (track.nextIndex >= track.sidx.segments.length) {
@@ -1977,6 +1989,7 @@
         startupBufferSeconds: session?.startupTargetSeconds || 0,
         startupWaitingEvents: session?.startupWaitingEvents || 0,
         bufferAheadLimit: session?.bufferAheadLimit || 0,
+        adaptiveBufferTarget: session && getSettings().adaptiveBuffer === true ? bufferTarget(session) : 0,
         // 二级缓冲: the seconds of video waiting in memory, and the bytes downloaded or on
         // their way and not yet written (see reserveBytes).
         reserve: session?.tracks?.length ? {

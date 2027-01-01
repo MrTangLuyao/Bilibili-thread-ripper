@@ -293,6 +293,13 @@ async function showMain(panel) {
       && event.detail === "video upos-sz-mirrorali.bilivideo.com after 0 KiB: range test failure at https://upos-sz-mirrorali.bilivideo.com/a.m4s"), "the failed range is not among the page events");
     assert.equal(/upsig|deadline=/.test(recorded.report), false, "a signed address got into report()");
     assert.ok(recorded.media.some(event => event.name === "error"), "the element's error event was not recorded");
+    await showTab(panel, "buffer");
+    const adaptive = panel.locator("#adaptive-buffer");
+    assert.equal(await adaptive.isChecked(), false);
+    await adaptive.check({ force: true });
+    await page.waitForFunction(() => __biliThreadRipperDebug.getSettings().adaptiveBuffer === true);
+    await adaptive.uncheck({ force: true });
+    await page.waitForFunction(() => __biliThreadRipperDebug.getSettings().adaptiveBuffer === false);
     // The slider only counts once the automatic mode is switched off.
     assert.equal(await panel.locator("#auto-concurrency").isChecked(), true);
     assert.equal(await panel.locator("#concurrency").isDisabled(), true);

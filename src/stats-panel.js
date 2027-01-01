@@ -184,7 +184,7 @@
     write("下载速度", speedText(speeds.at(-1) ?? stats.totalSpeedBps));
     draw(rows["下载速度"].part, speeds, 1);
     // The compatibility mode leaves how far to buffer to Bilibili's player.
-    const target = full ? Number(debug.bufferAheadLimit) || Number(settings.bufferAheadSeconds) || 0 : 0;
+    const target = full ? Math.round(debug.adaptiveBufferTarget) || Number(debug.bufferAheadLimit) || Number(settings.bufferAheadSeconds) || 0 : 0;
     write("缓冲", `${Math.round(Number(stats.bufferedAhead) || 0)}${target ? ` / ${target}` : ""} 秒`);
     draw(rows["缓冲"].part, buffers, Math.max(1, target));
     const threads = (stats.threadSpeeds || []).filter((item) => item.state === "active" && item.kind !== "meta");
