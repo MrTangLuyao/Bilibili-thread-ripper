@@ -511,10 +511,10 @@
       if (!response.body?.getReader) {
         const bytes = new Uint8Array(await response.arrayBuffer());
         received.bytes += bytes.byteLength;
-        received.chunks?.push(bytes);
+        received.chunks.push(bytes);
         if (settings.autoConcurrency) autoConcurrency.activity();
         report({ phase: "progress", id: transferId, bytes: bytes.byteLength });
-        return bytes;
+        return;
       }
       const reader = response.body.getReader();
       // Do not rely on fetch implementations to unblock read() after abort. A
@@ -522,12 +522,11 @@
       const cancelReader = () => { reader.cancel(controller.signal.reason).catch(() => {}); };
       controller.signal.addEventListener("abort", cancelReader, { once: true });
       if (controller.signal.aborted) cancelReader();
-      const chunks = [];
-      let total = 0;
       let stallTimer = null;
+      const stalled = () => controller.abort(new DOMException("CDN 子块停止传输", "TimeoutError"));
       const armStall = () => {
         clearTimeout(stallTimer);
-        stallTimer = setTimeout(() => controller.abort(new DOMException("CDN 子块停止传输", "TimeoutError")), settings.stallTimeoutMs);
+        stallTimer = setTimeout(stalled, settings.stallTimeoutMs);
       };
       armStall();
       try {
@@ -537,12 +536,10 @@
           if (done) break;
           armStall();
           const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
-          chunks.push(chunk);
-          total += chunk.byteLength;
           received.bytes += chunk.byteLength;
           // The recorder keeps what a failed attempt already received, so a retry or a
           // hedge copy can ask only for the missing tail.
-          received.chunks?.push(chunk);
+          received.chunks.push(chunk);
           if (settings.autoConcurrency) autoConcurrency.activity();
           report({ phase: "progress", id: transferId, bytes: chunk.byteLength });
         }
@@ -551,13 +548,6 @@
         controller.signal.removeEventListener("abort", cancelReader);
         reader.releaseLock?.();
       }
-      const bytes = new Uint8Array(total);
-      let offset = 0;
-      for (const chunk of chunks) {
-        bytes.set(chunk, offset);
-        offset += chunk.byteLength;
-      }
-      return bytes;
     }
 
     // begin: called once the request has its connection slot, and returns what to ask for.
@@ -569,7 +559,7 @@
       const deadlineAt = deadline ? deadline() : Infinity;
       const release = await semaphore.acquire(signal, priority, deadlineAt, queueClass,
         queueClass === QUEUE_ORDINARY && Number.isFinite(deadlineAt), deadline);
-      let received = { bytes: 0, chunks: [] };
+      let received;
       if (begin) {
         try {
           const plan = begin();
@@ -579,6 +569,8 @@
           release();
           throw error;
         }
+      } else {
+        received = { bytes: 0, chunks: [] };
       }
       const controller = new AbortController();
       const cancel = () => controller.abort(abortError(signal?.reason));
@@ -591,10 +583,14 @@
         const elapsedMs = Math.max(1, performance.now() - startedAt);
         const bps = received.bytes * 1000 / elapsedMs;
         const remaining = Math.max(0, piece.length - received.bytes);
-        const payload = { ...event, receivedBytes: received.bytes, totalBytes: piece.length,
-          bps, etaMs: bps > 0 ? Math.round(remaining * 1000 / bps) : null };
-        observeProgress?.({ ...payload, elapsedMs });
-        return onTransfer(payload);
+        // Each call owns a fresh event. The internal observer only reads it,
+        // before handing it to the public callback, which may retain it.
+        event.receivedBytes = received.bytes;
+        event.totalBytes = piece.length;
+        event.bps = bps;
+        event.etaMs = bps > 0 ? Math.round(remaining * 1000 / bps) : null;
+        observeProgress?.(event);
+        return onTransfer(event);
       };
       const transferId = report({ phase: "start", kind, totalBytes: piece.length, url,
         deadlineAt: Number.isFinite(deadlineAt) ? deadlineAt : null });
@@ -616,14 +612,14 @@
           // The status tells a refused signed address (4xx) apart from a node that is down.
           throw Object.assign(new Error(`Range 校验失败：HTTP ${response.status}`), { status: response.status });
         }
-        const bytes = await readBody(response, controller, transferId, settings, received, report);
-        if (bytes.byteLength !== piece.length) throw new Error(`子块长度不符：${bytes.byteLength}/${piece.length}`);
+        await readBody(response, controller, transferId, settings, received, report);
+        if (received.bytes !== piece.length) throw new Error(`子块长度不符：${received.bytes}/${piece.length}`);
         const elapsedMs = Math.max(1, performance.now() - startedAt);
-        recordMeter(bytes.byteLength, elapsedMs);
+        recordMeter(received.bytes, elapsedMs);
         // The node answered either way; only a large enough transfer says how fast it is.
-        resolver.success(url, bytes.byteLength >= SPEED_SAMPLE_MIN_BYTES ? bytes.byteLength * 1000 / elapsedMs : 0);
+        resolver.success(url, received.bytes >= SPEED_SAMPLE_MIN_BYTES ? received.bytes * 1000 / elapsedMs : 0);
         report({ phase: "done", id: transferId });
-        return { bytes, total: contentRange.total, url };
+        return { chunks: received.chunks, total: contentRange.total, url };
       } catch (error) {
         const canceled = error?.name === "AbortError";
         // A copy that lost the race was cut off, not broken, and what it had received by then
@@ -718,15 +714,16 @@
       const keepProgress = (base, recorder) => {
         const bytes = (base?.bytes || 0) + recorder.bytes;
         if (bytes > (prefix?.bytes || 0) && bytes < piece.length) {
-          prefix = { bytes, chunks: base ? [...base.chunks, ...recorder.chunks] : recorder.chunks.slice() };
+          prefix = { bytes, chunks: base ? base.chunks.concat(recorder.chunks) : recorder.chunks };
         }
       };
       const liveProgress = (context) => {
         if (!context) return null;
-        const chunks = context.recorder.chunks.slice();
-        let bytes = context.base?.bytes || 0;
-        for (const chunk of chunks) bytes += chunk.byteLength;
-        return { bytes, chunks: context.base ? [...context.base.chunks, ...chunks] : chunks };
+        // Snapshot the references only. The first copy may still append chunks.
+        const { base, recorder } = context;
+        const bytes = (base?.bytes || 0) + recorder.bytes;
+        if (bytes < RESUME_MIN_BYTES) return null;
+        return { bytes, chunks: base ? base.chunks.concat(recorder.chunks) : recorder.chunks.slice() };
       };
 
       // Failing a piece ends acceleration for the whole video, and the list can be as short as
@@ -829,7 +826,7 @@
               base = prefix && prefix.bytes >= RESUME_MIN_BYTES ? prefix : null;
               if (pairIndex) {
                 const live = liveProgress(contexts[0]);
-                if (live && live.bytes >= RESUME_MIN_BYTES && live.bytes > (base?.bytes || 0)) base = live;
+                if (live && live.bytes > (base?.bytes || 0)) base = live;
               }
               if (base && base.bytes >= piece.length) base = null;
               const startedAt = performance.now();
@@ -845,9 +842,8 @@
               const result = await attempt(piece, url, controllers[pairIndex].signal, kind, resolver,
                 priority + (pairIndex ? 20 : 0), begin, deadline, pairIndex ? null : observeFirst,
                 probe ? QUEUE_CRITICAL : startup ? QUEUE_STARTUP : QUEUE_ORDINARY);
-              return base
-                ? { bytes: core.concatChunks([...base.chunks, result.bytes], piece.length), total: result.total, url: result.url }
-                : result;
+              if (base) result.chunks = base.chunks.concat(result.chunks);
+              return result;
             } catch (error) {
               keepProgress(base, recorder);
               if (!pairIndex) firstFailed();
@@ -992,6 +988,13 @@
       return primary ? [primary, ...urls.filter((url) => url !== primary)] : urls;
     }
 
+    // Release the input chunks before waiting for the consumer (e.g. SourceBuffer).
+    function takeBytes(result, length) {
+      const bytes = core.concatChunks(result.chunks, length);
+      result.chunks = null;
+      return bytes;
+    }
+
     // Hands the finished pieces to onOrderedChunk in order: each one as soon as every piece
     // before it has been handed over. done() waits for what has been handed over so far.
     function orderedDelivery(pieces, onOrderedChunk) {
@@ -1005,7 +1008,7 @@
             while (ordered[next]) {
               const item = ordered[next];
               ordered[next] = null;
-              await onOrderedChunk(item.bytes, pieces[next], item.total);
+              await onOrderedChunk(takeBytes(item, pieces[next].length), pieces[next], item.total);
               next += 1;
             }
           });
@@ -1035,7 +1038,7 @@
         try {
           const winner = await startupAttempt(piece, candidates, resolver, options);
           return {
-            bytes: winner.bytes,
+            bytes: takeBytes(winner, piece.length),
             pieceCount: 1,
             total: winner.total || null,
             hosts: [new URL(winner.url).hostname]
@@ -1070,7 +1073,7 @@
         220,
         options.deadline
       );
-      await options.onOrderedChunk(headResult.bytes, head, headResult.total);
+      await options.onOrderedChunk(takeBytes(headResult, head.length), head, headResult.total);
       if (head.end >= range.end) {
         options.onStartupScheduled?.();
         return {
@@ -1119,7 +1122,7 @@
           earlyHedge
         );
         await delivery.add(orderedIndex, result);
-        return result;
+        return { total: result.total, url: result.url };
       });
       options.onStartupScheduled?.();
       const results = await Promise.all(pendingPieces);
@@ -1173,7 +1176,9 @@
       const primaries = parallel ? assignPrimaries(preferredUrls, resolver, pieces.length) : [];
       const earlyHedge = createEarlyHedge(rescueReserve);
       const progressive = typeof options.onOrderedChunk === "function";
-      const delivery = orderedDelivery(pieces, options.onOrderedChunk);
+      const direct = !progressive && range.end - range.start + 1 === range.length;
+      const delivery = progressive ? orderedDelivery(pieces, options.onOrderedChunk) : null;
+      let output = null;
       const results = await Promise.all(pieces.map(async (piece) => {
         const result = await downloadPiece(
           piece,
@@ -1186,14 +1191,29 @@
           deadline,
           earlyHedge
         );
-        if (progressive) await delivery.add(piece.index, result);
-        return result;
+        if (progressive) {
+          await delivery.add(piece.index, result);
+        } else if (!direct) {
+          // Preserve concatChunks validation after all transfers and total checks.
+          return { bytes: takeBytes(result, piece.length), total: result.total, url: result.url };
+        } else {
+          // Only winners write to the range. A late hedge cannot overwrite a
+          // completed piece. Copy the prefix and tail directly to their final offsets.
+          if (!output) output = new Uint8Array(range.length);
+          let offset = piece.start - range.start;
+          for (const chunk of result.chunks) {
+            output.set(chunk, offset);
+            offset += chunk.byteLength;
+          }
+          if (offset !== piece.end - range.start + 1) throw new Error("子块长度不符");
+        }
+        return { total: result.total, url: result.url };
       }));
       if (progressive) await delivery.done();
       const totals = results.map((item) => item.total).filter(Number.isSafeInteger);
       if (totals.length && totals.some((value) => value !== totals[0])) throw new Error("不同 CDN 返回的文件总长度不一致");
       return {
-        bytes: progressive ? null : core.concatChunks(results.map((item) => item.bytes), range.length),
+        bytes: progressive || direct ? output : core.concatChunks(results.map((item) => item.bytes), range.length),
         byteLength: range.length,
         pieceCount: pieces.length,
         streamed: progressive,

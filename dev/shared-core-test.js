@@ -342,3 +342,21 @@ test("range cache: copies in and out, drops a file of another length, and the le
   assert.equal(cache.size,0);
   assert.equal(cache.get("a.m4s",0,99),null);
 });
+
+test("range cache: a partial miss leaves eviction order intact across files",()=>{
+  const cache=load().core.createRangeCache(10);
+  cache.put("a",2,Uint8Array.of(2,3),20);
+  cache.put("b",0,Uint8Array.of(8,9),20);
+  cache.put("a",6,Uint8Array.of(6,7),20);
+  assert.equal(cache.get("a",2,7),null);
+  // Fill two gaps without replacing the bytes already cached.
+  cache.put("a",0,Uint8Array.of(0,1,0,0,4,5,0,0),20);
+  cache.put("c",0,new Uint8Array(4),20);
+  assert.equal(cache.size,10);
+  assert.equal(cache.get("a",2,3),null);
+  assert.equal(cache.get("b",0,1),null);
+  assert.deepEqual(cache.get("a",4,7).bytes,Uint8Array.of(4,5,6,7));
+  cache.put("a",2,Uint8Array.of(2,3),20);
+  assert.equal(cache.get("a",0,1),null);
+  assert.deepEqual(cache.get("a",2,7).bytes,Uint8Array.of(2,3,4,5,6,7));
+});

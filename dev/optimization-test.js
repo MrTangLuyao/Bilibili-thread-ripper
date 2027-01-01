@@ -54,6 +54,39 @@ test("a broken transfer is resumed from its received bytes instead of downloaded
   assert.equal(rescue[0].end,range.end);
 });
 
+test("out-of-order pieces preserve offsets for both buffered and streamed ranges",{timeout:5000},async()=>{
+  const range={start:137,end:137+256*1024,length:256*1024+1};
+  const urls=()=>[mediaUrl("upos-sz-mirrorali.bilivideo.com")];
+  const resolver={urls,ordered:urls,allows:()=>true,success(){},failure(){}};
+  for(const streamed of [false,true]){
+    const {idm}=load();
+    const tail=Promise.withResolvers();
+    const nativeFetch=async(url,init)=>{
+      const {start,end,length}=rangeOf(init);
+      if(start===range.start)await tail.promise;
+      const body=new ReadableStream({start(controller){
+        controller.enqueue(pattern(start,37));
+        controller.enqueue(pattern(start+37,length-37));
+        controller.close();
+      }});
+      return new Response(body,{status:206,headers:{"Content-Range":`bytes ${start}-${end}/1000000`}});
+    };
+    const downloader=idm.createDownloader({getSettings:()=>({concurrency:8}),nativeFetch,
+      onTransfer(event){if(event.phase==="done")tail.resolve();}});
+    const chunks=[];
+    const onOrderedChunk=(bytes,piece)=>{
+      assert.equal(piece.index,chunks.length);
+      chunks.push(bytes);
+    };
+    const result=await downloader.downloadRange(range,resolver,{maxConcurrency:2,onOrderedChunk:streamed?onOrderedChunk:null});
+    assert.equal(result.pieceCount,2);
+    assert.equal(result.total,1000000);
+    if(streamed)assert.equal(result.bytes,null);
+    const bytes=streamed?Buffer.concat(chunks):result.bytes;
+    assert.deepEqual(new Uint8Array(bytes),pattern(range.start,range.length));
+  }
+});
+
 test("pieces are spread over nodes by measured speed",{timeout:30000},async()=>{
   const {cdn,idm}=load();
   const FAST="upos-sz-mirrorali.bilivideo.com",SLOW="upos-sz-mirrorhw.bilivideo.com";

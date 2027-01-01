@@ -73,24 +73,50 @@
   function createRangeCache(limitBytes) {
     const limit = Math.max(0, Number(limitBytes) || 0);
     const files = new Map();
-    let size = 0, clock = 0;
+    // Set iteration is LRU order. Pieces touched together enter in byte order.
+    const lru = new Set();
+    let size = 0;
     function drop(key) {
       const file = files.get(key);
       if (!file) return;
-      for (const piece of file.pieces) size -= piece.bytes.byteLength;
+      for (const piece of file.pieces) {
+        size -= piece.bytes.byteLength;
+        lru.delete(piece);
+      }
       files.delete(key);
     }
+    // Non-overlapping pieces are sorted by both start and end.
+    function firstAt(pieces, start) {
+      let low = 0, high = pieces.length;
+      while (low < high) {
+        const mid = Math.floor((low + high) / 2);
+        if (pieces[mid].end < start) low = mid + 1;
+        else high = mid;
+      }
+      return low;
+    }
     function evict() {
-      while (size > limit) {
-        let oldest = null, owner = null;
-        for (const [key, file] of files) {
-          for (const piece of file.pieces) if (!oldest || piece.used < oldest.used) { oldest = piece; owner = key; }
+      if (size <= limit) return;
+      let affected = null;
+      for (const piece of lru) {
+        lru.delete(piece);
+        size -= piece.bytes.byteLength;
+        // At steady state a new segment often displaces just one old segment.
+        if (!affected && size <= limit) {
+          const pieces = files.get(piece.key).pieces;
+          pieces.splice(firstAt(pieces, piece.start), 1);
+          if (!pieces.length) files.delete(piece.key);
+          return;
         }
-        if (!oldest) return;
-        const file = files.get(owner);
-        file.pieces.splice(file.pieces.indexOf(oldest), 1);
-        size -= oldest.bytes.byteLength;
-        if (!file.pieces.length) files.delete(owner);
+        if (!affected) affected = new Set();
+        affected.add(piece.key);
+        if (size <= limit) break;
+      }
+      // Compact each affected file once, even when a large put displaced many pieces.
+      for (const key of affected) {
+        const file = files.get(key);
+        file.pieces = file.pieces.filter(piece => lru.has(piece));
+        if (!file.pieces.length) files.delete(key);
       }
     }
     return {
@@ -98,20 +124,34 @@
       get(key, start, end) {
         const file = files.get(key);
         if (!file || !(end >= start) || end >= file.total) return null;
-        const output = new Uint8Array(end - start + 1), used = [];
-        let at = start;
-        for (const piece of file.pieces) {
-          if (piece.end < at) continue;
-          if (piece.start > at) return null;
-          const to = Math.min(piece.end, end);
-          output.set(piece.bytes.subarray(at - piece.start, to - piece.start + 1), at - start);
-          used.push(piece);
-          at = to + 1;
-          if (at > end) break;
+        const pieces = file.pieces;
+        const first = firstAt(pieces, start);
+        // Check coverage before allocating or changing recency, even for a late gap.
+        if (first === pieces.length || pieces[first].start > start) return null;
+        const hit = pieces[first];
+        if (hit.start === start && hit.end === end) {
+          // A typed-array copy owns its buffer even when the caller transfers it.
+          const bytes = new Uint8Array(hit.bytes);
+          lru.delete(hit);
+          lru.add(hit);
+          return { bytes, total: file.total };
         }
-        if (at <= end) return null;
-        clock += 1;
-        for (const piece of used) piece.used = clock;
+        let last = first;
+        while (pieces[last].end < end) {
+          if (!pieces[last + 1] || pieces[last + 1].start !== pieces[last].end + 1) return null;
+          last += 1;
+        }
+        const output = new Uint8Array(end - start + 1);
+        for (let i = first; i <= last; i += 1) {
+          const piece = pieces[i];
+          const from = Math.max(start, piece.start);
+          const to = Math.min(end, piece.end);
+          const bytes = from === piece.start && to === piece.end
+            ? piece.bytes : piece.bytes.subarray(from - piece.start, to - piece.start + 1);
+          output.set(bytes, from - start);
+          lru.delete(piece);
+          lru.add(piece);
+        }
         return { bytes: output, total: file.total };
       },
       put(key, start, bytes, total) {
@@ -121,11 +161,13 @@
         // Another length is another file: what was kept of the old one is no use.
         if (file && file.total !== total) { drop(key); file = null; }
         if (!file) { file = { total, pieces: [] }; files.set(key, file); }
-        clock += 1;
+        const pieces = file.pieces;
+        const first = !pieces.length || pieces[pieces.length - 1].end < start
+          ? pieces.length : firstAt(pieces, start);
         const gaps = [];
         let at = start;
-        for (const piece of file.pieces) {
-          if (piece.end < at) continue;
+        for (let i = first; i < pieces.length; i += 1) {
+          const piece = pieces[i];
           if (piece.start > end) break;
           if (piece.start > at) gaps.push([at, piece.start - 1]);
           at = Math.max(at, piece.end + 1);
@@ -133,13 +175,18 @@
         }
         if (at <= end) gaps.push([at, end]);
         for (const [from, to] of gaps) {
-          file.pieces.push({ start: from, end: to, bytes: bytes.slice(from - start, to - start + 1), used: clock });
+          const piece = { key, start: from, end: to, bytes: bytes.slice(from - start, to - start + 1) };
+          // A single gap needs one insertion. Several gaps are
+          // appended in byte order and sorted together to avoid repeated splices.
+          if (gaps.length === 1 && first < pieces.length) pieces.splice(firstAt(pieces, from), 0, piece);
+          else pieces.push(piece);
+          lru.add(piece);
           size += to - from + 1;
         }
-        file.pieces.sort((a, b) => a.start - b.start);
+        if (gaps.length > 1) pieces.sort((a, b) => a.start - b.start);
         evict();
       },
-      clear() { files.clear(); size = 0; },
+      clear() { files.clear(); lru.clear(); size = 0; },
       get size() { return size; }
     };
   }
