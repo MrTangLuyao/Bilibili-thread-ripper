@@ -95,12 +95,80 @@
     return audio === 1 || audio === 2 ? audio : 0;
   }
 
-  // "默认" in the player's 播放策略 menu keeps AV1 > HEVC > AVC. A codec picked there comes
-  // first; a quality that does not have it falls back to that order.
-  function codecPriority(representation, preferredCodec = "") {
-    const family = codecFamily(representation);
-    if (preferredCodec && family === preferredCodec) return 4;
-    return { av1: 3, hevc: 2, avc: 1, other: 0 }[family] || 0;
+  const CODEC_PRIORITY = { av1: 3, hevc: 2, avc: 1, other: 0 };
+  const DECODING_TIMEOUT_MS = 500;
+
+  function qualityKey(item) {
+    return Number(item.id) || `${Number(item.height) || 0}-${Math.round(frameRate(item))}`;
+  }
+
+  function videoDecodingConfig(item) {
+    const video = {
+      contentType: mimeFor(item, "video"),
+      width: Number(item.width), height: Number(item.height),
+      bitrate: Number(item.bandwidth), framerate: frameRate(item)
+    };
+    if (![video.width, video.height, video.bitrate, video.framerate].every((n) => Number.isFinite(n) && n > 0)) return null;
+    return { type: "media-source", video };
+  }
+
+  // Shared by all selections of one player, including a newer playinfo with fresh URLs.
+  // Bound each query from the moment it starts, so a slow codec cannot hold up the next one.
+  function getDecodingInfo(item, cache) {
+    const config = videoDecodingConfig(item);
+    if (!config) return null;
+    const key = JSON.stringify(config);
+    if (cache.has(key)) return cache.get(key);
+    const entry = { pending: null, supported: undefined, efficient: false };
+    cache.set(key, entry);
+    let timer;
+    const timeout = new Promise((resolve) => { timer = setTimeout(resolve, DECODING_TIMEOUT_MS); });
+    const probe = Promise.resolve().then(() => root.navigator.mediaCapabilities.decodingInfo(config));
+    entry.pending = Promise.race([probe, timeout]).catch(() => null).then((info) => {
+      clearTimeout(timer);
+      entry.pending = null;
+      // A timeout or a rejected query only affects this selection. Keep definite
+      // answers, including unsupported codecs, for the lifetime of this player.
+      if (typeof info?.supported !== "boolean") cache.delete(key);
+      entry.supported = info?.supported;
+      entry.efficient = info?.supported === true && info.powerEfficient === true;
+    });
+    return entry;
+  }
+
+  // Candidates of one quality are already in AV1 > HEVC > AVC order. A manual choice
+  // wins even if it costs more power. "smooth" alone can be true for software AV1 (#89).
+  function chooseVideoRepresentation(candidates, codec, checks = []) {
+    return candidates.find((item) => codecFamily(item) === codec)
+      || candidates.find((_, i) => checks[i]?.efficient)
+      || candidates.find((_, i) => checks[i]?.supported !== false)
+      || candidates[0];
+  }
+
+  // Only the target quality can delay a start. The rest supply bitrate estimates for 自动.
+  function probeVideoCodecs(selection, byQuality, codec, cache) {
+    const { videos, preferred } = selection;
+    const target = videos.indexOf(preferred);
+    function refine(index) {
+      const item = videos[index];
+      const candidates = byQuality.get(qualityKey(item));
+      if (codecFamily(item) === codec || candidates.length < 2) return;
+      const checks = candidates.map((candidate) => getDecodingInfo(candidate, cache));
+      // Query in parallel, wait in codec order. An efficient AV1 result decides the
+      // choice even if the AVC query never answers.
+      function finish() {
+        const first = checks.find((check) => check?.pending || check?.efficient);
+        if (first?.pending) return first.pending.then(finish);
+        videos[index] = chooseVideoRepresentation(candidates, codec, checks);
+        if (index === target) {
+          selection.preferred = videos[index];
+          selection.efficient = Boolean(first?.efficient);
+        }
+      }
+      return finish();
+    }
+    selection.pending = refine(target);
+    for (let i = 0; i < videos.length; i++) if (i !== target) refine(i);
   }
 
   function qualityLabel(representation) {
@@ -145,22 +213,24 @@
   // names the one it was asked for, which the native player soon leaves (#69). Without it the
   // quality already playing (currentId) stays, then the playinfo's own. preferredCodec is the
   // codec chosen there, "" for "默认". preferredAudio is the audio chosen there (see
-  // normalizeAudio).
-  function selectRepresentations(playinfo, preferredQuality = 0, preferredCodec = "", preferredAudio = 0, autoQuality = 0, currentId = 0) {
+  // normalizeAudio). A player supplies its decoding cache and waits for selection.pending
+  // before using the selected video. Synchronous manifest inspection needs no probing.
+  function selectRepresentations(playinfo, preferredQuality = 0, preferredCodec = "", preferredAudio = 0, autoQuality = 0, currentId = 0, decodingCache = null) {
     const body = dashBody(playinfo);
     const dash = body?.dash;
     if (!dash) throw new Error("页面没有 DASH 播放清单");
     const codec = normalizeCodec(preferredCodec);
     const byQuality = new Map();
     for (const representation of (dash.video || []).filter((item) => supported(item, "video"))) {
-      const key = Number(representation.id) || `${Number(representation.height) || 0}-${Math.round(frameRate(representation))}`;
-      const existing = byQuality.get(key);
-      if (!existing || codecPriority(representation, codec) > codecPriority(existing, codec) ||
-          (codecPriority(representation, codec) === codecPriority(existing, codec) && (Number(representation.bandwidth) || 0) > (Number(existing.bandwidth) || 0))) {
-        byQuality.set(key, representation);
-      }
+      const key = qualityKey(representation);
+      if (!byQuality.has(key)) byQuality.set(key, []);
+      byQuality.get(key).push(representation);
     }
-    const videos = Array.from(byQuality.values()).sort((a, b) =>
+    const videos = Array.from(byQuality.values(), (candidates) => {
+      candidates.sort((a, b) => CODEC_PRIORITY[codecFamily(b)] - CODEC_PRIORITY[codecFamily(a)]
+        || (Number(b.bandwidth) || 0) - (Number(a.bandwidth) || 0));
+      return chooseVideoRepresentation(candidates, codec);
+    }).sort((a, b) =>
       (Number(b.height) || 0) - (Number(a.height) || 0) || frameRate(b) - frameRate(a) ||
       (Number(b.bandwidth) || 0) - (Number(a.bandwidth) || 0));
     // Dolby and Hi-Res sources keep their tracks in dash.dolby.audio / dash.flac.audio;
@@ -185,7 +255,11 @@
       || byId(requestedQuality)
       || videos.find((item) => (Number(item.height) || 0) <= 2160)
       || videos[0];
-    return { audio, dash, preferred, videos };
+    const selection = { audio, dash, preferred, videos };
+    if (decodingCache && typeof root.navigator?.mediaCapabilities?.decodingInfo === "function") {
+      probeVideoCodecs(selection, byQuality, codec, decodingCache);
+    }
+    return selection;
   }
 
   function representationUrl(representation) {
@@ -430,14 +504,18 @@
     const preferredAudio = normalizeAudio(options.preferredAudio);
     // In 自动, the quality the native player shows (see selectRepresentations).
     let autoQuality = Math.max(0, Math.trunc(Number(options.autoQuality)) || 0);
-    let selection = selectRepresentations(currentPlayinfo, preferredQuality, preferredCodec, preferredAudio, autoQuality);
+    const decodingCache = new Map();
+    const select = (playinfo, currentId = 0) => selectRepresentations(
+      playinfo, preferredQuality, preferredCodec, preferredAudio, autoQuality, currentId, decodingCache);
+    let selection = select(currentPlayinfo);
+    let selectionRequests = 0;
+    let selecting = false;
     // The two representation objects the running session downloads from. Its resolvers keep
     // reading them, so fresh addresses always go into these two and never into a newer
     // selection's copies.
     let selectedVideo = selection.preferred;
     let selectedAudio = selection.audio;
     let sessionStarts = 0;
-    let sessionRequests = 0;
     let session = null;
     let destroyed = false;
     let nativeUiReady = typeof options.isNativeUiReady !== "function";
@@ -473,17 +551,28 @@
       if (timeline.length > 120) timeline.shift();
     }
     const eventController = new AbortController();
-    // The viewer's position and intent, as last seen while our source was on the element.
+    // The viewer's position and intent, as last seen before a source change.
     // Bilibili's player can put its own source for the same video in place at any time, and
     // the element then reads that source's zero and is paused, whatever the viewer had (#54).
     const lastSeen = { time: 0, playing: false };
+    let pendingViewerPaused = false;
+    // While the first selection waits, the native player may still be attaching its
+    // first source. Only replacing an existing one calls for a retake (e.g. Hi-Res).
+    let nativeSrc = video.getAttribute("src");
+    let externalSourceDetected = false;
+    function sameSource() {
+      if (session) return video.src === session.objectUrl;
+      const src = video.getAttribute("src");
+      if (!nativeSrc) nativeSrc = src;
+      return src === nativeSrc;
+    }
     // When a pause() made during a wait for data last took back the wish to play.
     let heldPauseAt = -Infinity;
     const sourceObserver = new MutationObserver(() => {
       const candidate = session;
-      if (destroyed || !candidate || candidate.disposed || video.src === candidate.objectUrl) return;
-      if (candidate.externalSourceDetected) return;
-      candidate.externalSourceDetected = true;
+      if (destroyed || externalSourceDetected || candidate?.disposed || sameSource()) return;
+      externalSourceDetected = true;
+      selecting = false;
       // Bilibili's player pauses the element right before it puts its own source in place.
       // That pause belongs to the switch: read as the viewer's, the retake stayed paused at
       // zero while Bilibili went on showing the video playing (#65). A playing element's own
@@ -494,9 +583,11 @@
         note("pause taken as the switch's", `${Math.round(sincePause)} ms before the new source`);
       }
       rememberNativeRestore(restoreKey, lastSeen.time);
-      candidate.controller.abort(new DOMException("B站原生播放器正在切换媒体源", "AbortError"));
-      clearInterval(candidate.timer);
-      clearTimeout(candidate.endRetryTimer);
+      if (candidate) {
+        candidate.controller.abort(new DOMException("B站原生播放器正在切换媒体源", "AbortError"));
+        clearInterval(candidate.timer);
+        clearTimeout(candidate.endRetryTimer);
+      }
       sourceObserver.disconnect();
       options.onNativeSourceChange?.({ src: video.currentSrc || video.src || "" });
     });
@@ -534,7 +625,7 @@
     const pauseElement = () => (reportsIntent ? realPause.call(video) : video.pause());
     function holdingForPlay() {
       const candidate = session;
-      return Boolean(candidate && sessionIsCurrent(candidate) && !candidate.externalSourceDetected
+      return Boolean(candidate && sessionIsCurrent(candidate)
         && (!candidate.playbackActivated || candidate.recovering) && candidate.resumeWanted && elementPaused());
     }
     // Only for a moment, though. Bilibili's player reads video.paused when it hears "pause";
@@ -557,11 +648,31 @@
       if (current?.isTrusted && current.target === video && !VIEWER_INPUT.test(current.type)) return false;
       return viewerActed();
     }
+    // Before the first session, pause() on an already paused element sends no event.
+    // Keep an explicit pause distinct from starting with autoplay off (#61).
+    function notePendingIntent(playing, event) {
+      if (externalSourceDetected || !sameSource()) return;
+      // Even a pause made by the core can be the last look at the old position.
+      lastSeen.time = playbackPosition();
+      if (event) {
+        // A quick play then pause can leave a stale play event in the queue. A pause
+        // delivered on the old source, unlike the switch's dropped pause, counts (#65).
+        if (playing === elementPaused()) return;
+        heldPauseAt = -Infinity;
+        if (!viewerActed()) return;
+      } else {
+        if (!viewersCall()) return;
+        if (!playing && lastSeen.playing) heldPauseAt = performance.now();
+      }
+      pendingViewerPaused = !playing;
+      lastSeen.playing = playing;
+    }
     // A viewer who paused while the start loaded means the video to stay paused once it is
     // ready, and the core's autoplay used to start it anyway (#61).
     function holdsBackPlay() {
       const candidate = session;
-      return Boolean(candidate && sessionIsCurrent(candidate) && !candidate.playbackActivated
+      if (!candidate) return pendingViewerPaused && !externalSourceDetected && sameSource();
+      return Boolean(sessionIsCurrent(candidate) && !candidate.playbackActivated
         && !candidate.resumeWanted && candidate.viewerPaused && !viewersCall());
     }
     if (reportsIntent) {
@@ -570,6 +681,7 @@
         configurable: true,
         writable: true,
         value() {
+          if (!session) notePendingIntent(false);
           if (!holdingForPlay()) return pauseElement();
           // While the start loads, a pause() is the viewer's only right after a click or a key
           // press, as for play(). Bilibili's core pauses the element then too: right before
@@ -589,6 +701,7 @@
         configurable: true,
         writable: true,
         value() {
+          if (!session) notePendingIntent(true);
           if (!holdsBackPlay()) return realPlay.apply(video, arguments);
           note("play held back", "paused by the viewer during the start");
           // What the browser answers a play() that a pause interrupted.
@@ -612,7 +725,7 @@
     });
 
     function sessionIsCurrent(candidate) {
-      return !destroyed && session === candidate && !candidate.disposed && !candidate.externalSourceDetected;
+      return !destroyed && !externalSourceDetected && session === candidate && !candidate.disposed;
     }
 
     function presentedVideo() {
@@ -1355,18 +1468,8 @@
     }
 
     async function startSession(representation, playbackState) {
-
+      if (destroyed || externalSourceDetected) return;
       downloaderFactory.autoConcurrency?.newSession();
-      if (destroyed) return;
-      const request = ++sessionRequests;
-      const settling = nativeSourceSettled(video);
-      if (settling) {
-        const waitedFrom = performance.now();
-        await settling;
-        note("waited for Bilibili's source buffers", `${Math.round(performance.now() - waitedFrom)} ms`);
-        // A later start replaced this one meanwhile.
-        if (destroyed || request !== sessionRequests) return;
-      }
       const previous = session;
       // Read once: selection can be replaced by a new playinfo while this session starts.
       const audio = selection.audio;
@@ -1379,7 +1482,7 @@
       ownMediaSources.add(mediaSource);
       const objectUrl = URL.createObjectURL(mediaSource);
       const candidate = {
-        disposed: false, fatal: false, externalSourceDetected: false, generation: 0,
+        disposed: false, fatal: false, generation: 0,
         seekPending: false, qualityRequest: null, videoSplice: null, qualityBoundary: null,
         controller: new AbortController(), mediaSource, objectUrl,
         timer: null, endRetryTimer: null, tracks: [], ending: false, streamEnded: false,
@@ -1391,7 +1494,8 @@
         startupWaitingEvents: 0, resumeWanted: playbackState.resume, ownPauses: 0, takeoverPause: false, holdStartedAt: 0, holdTimer: null,
         // A start that replaces one the viewer paused (a quality switch while it loads) is
         // one the viewer paused too.
-        viewerPaused: Boolean(previous?.viewerPaused && !previous.playbackActivated && !playbackState.resume),
+        viewerPaused: !playbackState.resume && (previous
+          ? previous.viewerPaused && !previous.playbackActivated : pendingViewerPaused),
         volume: playbackState.volume, muted: playbackState.muted, playbackRate: playbackState.playbackRate,
         startTime: Math.max(0, Number(playbackState.time) || 0),
         forceStartTime: Boolean(playbackState.forceTime),
@@ -1639,13 +1743,15 @@
     // video again (#61). Only a play or pause right after a click or a key press counts then
     // (see viewerActed).
     const changesIntent = (candidate) => (candidate.playbackActivated ? candidate.recovering : viewerActed());
-    video.addEventListener("play", () => {
+    video.addEventListener("play", (event) => {
       const candidate = session;
-      if (candidate && sessionIsCurrent(candidate) && changesIntent(candidate)) candidate.resumeWanted = true;
+      if (!candidate) return notePendingIntent(true, event);
+      if (sessionIsCurrent(candidate) && changesIntent(candidate)) candidate.resumeWanted = true;
     }, { signal: eventController.signal });
-    video.addEventListener("pause", () => {
+    video.addEventListener("pause", (event) => {
       const candidate = session;
-      if (!candidate || !sessionIsCurrent(candidate)) return;
+      if (!candidate) return notePendingIntent(false, event);
+      if (!sessionIsCurrent(candidate)) return;
       if (candidate.takeoverPause) candidate.takeoverPause = false;
       else if (candidate.ownPauses > 0) candidate.ownPauses -= 1;
       else if (changesIntent(candidate)) {
@@ -1681,8 +1787,8 @@
     // progress bar, or a quality change during loading, leave the video paused for good.
     function wantsToPlay() {
       const candidate = session;
-      if (candidate?.externalSourceDetected) return lastSeen.playing;
-      if (candidate && sessionIsCurrent(candidate) && (!candidate.playbackActivated || candidate.recovering)) return Boolean(candidate.resumeWanted);
+      if (!candidate || externalSourceDetected) return lastSeen.playing;
+      if (sessionIsCurrent(candidate) && (!candidate.playbackActivated || candidate.recovering)) return Boolean(candidate.resumeWanted);
       return !elementPaused();
     }
 
@@ -1690,14 +1796,16 @@
     // element its source, which reads zero until the session has moved it to its start.
     function playbackPosition() {
       const candidate = session;
-      if (candidate?.externalSourceDetected) return lastSeen.time;
+      if (externalSourceDetected) return lastSeen.time;
       const current = Number(video.currentTime) || 0;
-      return current === 0 && candidate && sessionIsCurrent(candidate) && !candidate.playbackActivated ? candidate.startTime : current;
+      // The native element may have advanced during the probe. An explicit retake or
+      // episode start still belongs to the new video, even if the element shows the old one.
+      if (!candidate) return hasInitialTime ? initialTime : current;
+      return current === 0 && sessionIsCurrent(candidate) && !candidate.playbackActivated ? candidate.startTime : current;
     }
 
     function noteViewer() {
-      const candidate = session;
-      if (!candidate || !sessionIsCurrent(candidate) || video.src !== candidate.objectUrl) return;
+      if (destroyed || externalSourceDetected || session?.disposed || !sameSource()) return;
       lastSeen.time = playbackPosition();
       lastSeen.playing = wantsToPlay();
     }
@@ -1777,19 +1885,49 @@
     }
 
     async function updatePlayinfo(playinfo) {
-      if (destroyed) return;
-      // A refreshed playinfo names a quality of its own; in 自动 the one playing stays. So does
-      // a quality picked by hand that the viewer just left for 自动: the menu goes on showing
-      // it there, and the playinfo's own quality is often a lower one (#69).
-      const next = selectRepresentations(playinfo, preferredQuality, preferredCodec, preferredAudio, autoQuality, preferredQuality ? 0 : Number(selectedVideo?.id) || 0);
+      if (destroyed || externalSourceDetected) return;
       // Bilibili's page and the timed refresh both bring playinfos, and the one that arrives
       // last is not always the newer one. An older one is dropped whole: kept as the current
       // playinfo it would hand its addresses to the next session, after a seek or a quality
       // change, although the running session was protected from them. Every file the two
       // name in common counts, not only the quality that is playing.
       if (playinfo !== currentPlayinfo && namesOlderAddresses(playinfo)) return;
+      // A refreshed playinfo names a quality of its own; in 自动 the one playing stays. So does
+      // a quality picked by hand that the viewer just left for 自动: the menu goes on showing
+      // it there, and the playinfo's own quality is often a lower one (#69).
+      const next = select(playinfo, preferredQuality ? 0 : Number(selectedVideo?.id) || 0);
       currentPlayinfo = playinfo;
+      await commitSelection(next);
+    }
+
+    async function commitSelection(next) {
+      const request = ++selectionRequests;
+      const started = performance.now();
+      // Let Bilibili finish opening its buffers (#29) while we check the target codecs.
+      // A new menu choice or a fresher playinfo can arrive before the first session exists.
+      let settling = !session && nativeSourceSettled(video);
+      selecting = Boolean(next.pending || settling);
+      if (next.pending) await next.pending;
+      if (destroyed || request !== selectionRequests || externalSourceDetected) return;
+      const elapsed = Math.round(performance.now() - started);
+      // The native source may have opened while decodingInfo was pending.
+      if (!session && next.pending && !settling) settling = nativeSourceSettled(video);
+      if (settling) {
+        await settling;
+        if (destroyed || request !== selectionRequests || externalSourceDetected) return;
+        note("waited for Bilibili's source buffers", `${Math.round(performance.now() - started)} ms`);
+      }
+      // A synchronous menu change can also get here before the src observer runs.
+      if (!session && !sameSource()) return;
+      selecting = false;
+      const codec = codecFamily(next.preferred);
+      const reason = codec === preferredCodec ? "preferred" : next.efficient ? "power efficient" : "fallback";
+      if (!session || preferredCodec !== selection.preferredCodec || !sameRepresentation(selection.preferred, next.preferred)) {
+        note("codec choice", `qn ${Number(next.preferred.id) || 0} ${codec} (${reason}, ${elapsed} ms)`);
+      }
+      next.preferredCodec = preferredCodec;
       selection = next;
+      if (!session) return startSession(next.preferred, { ...playbackState(), forceTime: hasInitialTime });
       await applySelection();
     }
 
@@ -1863,6 +2001,7 @@
       const state = playbackState();
       const time = playbackPosition() || original.currentTime;
       destroyed = true;
+      decodingCache.clear();
       releaseElement();
       clearTimeout(seekTimer);
       eventController.abort();
@@ -1926,17 +2065,7 @@
       : !original.wasPaused || (original.currentTime < 1 && options.autoplay !== false);
     lastSeen.time = initialTime;
     lastSeen.playing = initialResume;
-    startSession(selectedVideo, {
-      // The native player may already have rendered its first frames before the
-      // accelerated MediaSource is ready. Preserve that exact position: forcing
-      // every handoff below two seconds back to zero produces a visible replay.
-      time: initialTime,
-      forceTime: hasInitialTime,
-      resume: initialResume,
-      volume: original.volume,
-      muted: original.muted,
-      playbackRate: original.playbackRate || 1
-    }).catch((error) => { if (session) fatal(session, error); });
+    commitSelection(selection).catch((error) => { if (session) fatal(session, error); });
 
     return Object.freeze({
       applySettings() { ensureBuffer(); },
@@ -1958,7 +2087,7 @@
         architecture: "bilibili-native-ui-progressive-mse-0.8-core",
         quality: qualityLabel(presentedVideo()),
         qualityId: Number(presentedVideo()?.id) || 0,
-        qualitySwitching: Boolean(session?.qualityRequest || session?.videoSplice || session?.qualityBoundary),
+        qualitySwitching: Boolean(selecting || session?.qualityRequest || session?.videoSplice || session?.qualityBoundary),
         // Every quality the playinfo offers, whether this browser plays it or not.
         qualities: [...new Set((selection.dash?.video || []).map((item) => Number(item?.id) || 0).filter(Boolean))].sort((a, b) => b - a),
         // The element's own paused state; video.paused answers for the page (see above).

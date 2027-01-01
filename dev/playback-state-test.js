@@ -45,6 +45,131 @@
     } finally { player.destroy({ resumeNative: false }); }
   }
 
+  // #89: HEVC is unavailable, AV1 reports smooth playback, only AVC is power efficient.
+  async function codecFallback() {
+    const stream = (codecs, bandwidth) => ({ ...representation(120, codecs, 2160), width: 3840, frame_rate: "60000/1000", bandwidth });
+    const fourK = deadline => ({ dash: { ...playinfo.data.dash,
+      video: [stream("av01.0.13M.08", 16940000), stream("hev1.1.6.L153.90", 20000000), stream("avc1.640034", 25000000)]
+        .map(item => ({ ...item, baseUrl: `${item.baseUrl}?deadline=${deadline}` })) } });
+    const original = 2000000000, refreshed = 2100000000;
+    const options = { preferredQuality: 120, preferredCodec: "", initialTime: 19.2, initialResume: true };
+    let hold, probes = 0;
+    root.MediaSource.isTypeSupported = type => !type.includes("hev1");
+    Object.defineProperty(navigator, "mediaCapabilities", { configurable: true, value: {
+      async decodingInfo({ video }) {
+        probes++;
+        if (hold) await hold;
+        return { supported: true, smooth: true, powerEfficient: video.contentType.includes("avc1") };
+      }
+    } });
+    async function check(player, name, expected, sessions, deadline, playing = true) {
+      await ready(player);
+      const { codec, sessionStarts, qualityId, videoBandwidth, urlDeadline } = player.getDebug();
+      const bitrate = player.playableQualities().find(item => item.id === 120)?.bandwidth;
+      checks.push({ name, codec, sessionStarts, qualityId, bitrate, urlDeadline, probes, paused: video.paused, time: video.currentTime,
+        pass: codec === expected && sessionStarts === sessions && qualityId === 120 && urlDeadline === deadline && probes === 2
+          && bitrate === videoBandwidth && bitrate === (expected === "avc" ? 25000000 : 16940000)
+          && Math.abs(video.currentTime - 19.2) < 0.01 && video.paused === !playing && player.wantsToPlay() === playing });
+    }
+    for (const preferredCodec of ["", "hevc"]) {
+      probes = 0;
+      const initialResume = preferredCodec === "hevc";
+      const player = create({ ...options, preferredCodec, initialResume, playinfo: fourK(original) });
+      try {
+        await check(player, `4K60: ${preferredCodec || "default"} starts directly with AVC`, "avc", 1, original, initialResume);
+        if (!preferredCodec) continue;
+        await player.updatePlayinfo(fourK(refreshed));
+        await player.setCodec("avc");
+        await check(player, "AVC after URL refresh: same session", "avc", 1, refreshed);
+        await player.setCodec("av1");
+        await check(player, "explicit AV1 wins", "av1", 2, refreshed);
+        await player.setCodec("");
+        await check(player, "default returns to AVC", "avc", 3, refreshed);
+      } finally { player.destroy({ resumeNative: false }); }
+    }
+    // #61: a real element only queues an event when its state changes. In particular,
+    // pause() while already paused gives the player no "pause" event to listen for.
+    let paused = true;
+    // A load drops pending events from the previous source.
+    const later = (name, src = video.src) => setTimeout(() => {
+      if (src === video.src) video.dispatchEvent(new Event(name));
+    }, 0);
+    const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+    Object.defineProperty(video, "paused", { configurable: true, get: () => paused });
+    video.play = () => { if (paused) { paused = false; later("play"); } return Promise.resolve(); };
+    video.pause = () => { if (!paused) { paused = true; later("pause"); } };
+    const activation = { isActive: false };
+    Object.defineProperty(navigator, "userActivation", { configurable: true, value: activation });
+    const corePlay = () => video.play().then(() => "played", error => error.name);
+    for (const action of ["switch", "destroy", "pause", "pause while playing", "quick pause", "resume", "core pause", "new episode"]) {
+      let release;
+      hold = new Promise(resolve => { release = resolve; });
+      probes = 0;
+      const initialTime = action === "switch" ? options.initialTime : action === "new episode" ? 0 : undefined;
+      const player = create({ ...options, playinfo: fourK(original), initialTime });
+      try {
+        await tick();
+        if (!probes || player.getDebug().sessionStarts) throw new Error("expected pending 4K60 probes before startup");
+        if (action === "destroy") {
+          player.destroy({ resumeNative: false });
+          release();
+          await tick();
+          checks.push({ name: "no startup after destroy", pass: !player.getDebug().sessionStarts && !video.hasAttribute("src") });
+        } else if (action === "switch") {
+          const refresh = player.updatePlayinfo(fourK(refreshed));
+          const choose = player.setCodec("av1");
+          release();
+          await Promise.all([refresh, choose]);
+          await check(player, "fresh URLs and manual AV1 supersede pending probes", "av1", 1, refreshed);
+        } else if (action === "new episode") {
+          // The element can still show the previous episode while the new one starts.
+          video.currentTime = 27;
+          video.dispatchEvent(new Event("timeupdate"));
+          release();
+          await ready(player);
+          const { sessionStartTime } = player.getDebug();
+          checks.push({ name: "explicit zero wins over the previous episode", sessionStartTime,
+            pass: sessionStartTime === 0 && video.currentTime === 0 });
+        } else {
+          video.currentTime = 27;
+          if (action === "pause while playing" || action === "core pause") {
+            await video.play();
+            await tick();
+          }
+          activation.isActive = action !== "core pause";
+          // Finish probing between the queued play and pause. The load drops the latter.
+          const stalePlay = action === "quick pause" && new Promise(resolve => video.addEventListener("play", resolve, { once: true }));
+          if (stalePlay) await video.play();
+          video.pause();
+          await (stalePlay || tick());
+          const wantedAfterPause = player.wantsToPlay();
+          if (action === "resume") {
+            await video.play();
+            await tick();
+          }
+          activation.isActive = false;
+          const shouldPlay = action === "resume" || action === "core pause";
+          // The native core tries to start both before and just after BTR takes over.
+          if (player.getDebug().sessionStarts) throw new Error("probe ended before the viewer's input");
+          const probing = shouldPlay ? null : await corePlay();
+          release();
+          await tick();
+          const first = player.getDebug();
+          const loading = shouldPlay ? null : await corePlay();
+          await ready(player);
+          const { sessionStartTime, resumeWanted } = player.getDebug();
+          checks.push({ name: `${action} during codec probing`, wantedAfterPause, probing, loading, sessionStartTime, resumeWanted,
+            pass: wantedAfterPause === (action === "core pause") && first.sessionStarts === 1 && !first.playbackActivated
+              && first.resumeWanted === shouldPlay
+              && (shouldPlay || (probing === "AbortError" && loading === "AbortError"))
+              && sessionStartTime === 27 && video.currentTime === 27 && resumeWanted === shouldPlay
+              && video.paused === !shouldPlay && player.wantsToPlay() === shouldPlay });
+        }
+      } finally { release(); player.destroy({ resumeNative: false }); }
+    }
+    delete navigator.userActivation;
+  }
+
   try {
     await switched("paused at zero: quality", {}, "setQuality", 64, 0, false);
     await switched("paused in the first second: codec", { initialTime: 0.5 }, "setCodec", "av1", 0.5, false);
@@ -86,10 +211,11 @@
       player.destroy({ resumeNative: true, handBack(_video, time, play) { handedBack = { time, play }; return true; } });
       checks.push({ name: "paused at zero: native handoff", handedBack, pass: handedBack?.time === 0 && handedBack.play === false });
     } finally { player.destroy({ resumeNative: false }); }
+    await codecFallback();
   } catch (error) { errors.push(String(error?.message || error)); }
 
   const result = document.getElementById("playback-state-result");
-  const pass = errors.length === 0 && checks.length === 10 && checks.every(check => check.pass);
+  const pass = errors.length === 0 && checks.length === 23 && checks.every(check => check.pass);
   result.textContent = JSON.stringify({ checks, errors, pass });
   result.dataset.pass = String(pass);
 })(globalThis);

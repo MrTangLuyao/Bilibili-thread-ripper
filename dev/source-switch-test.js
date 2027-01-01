@@ -10,6 +10,7 @@
 
   const CHANNEL = "__BILI_RANGE_ACCELERATOR_V1__";
   const BVID = "BV1switch0001";
+  const probe = new URLSearchParams(location.search).get("probe");
   const KV_CONFIG = "bilibili_player_kv_config";
   const SEGMENT_SECONDS = 2;
   const SEGMENT_COUNT = 400;
@@ -194,7 +195,82 @@
   const settings = (payload) => root.postMessage({ channel: CHANNEL, type: "settings", payload: { enabled: true, mode: "mainland", concurrency: 8, ...payload } }, "*");
   document.addEventListener("DOMContentLoaded", () => settings({ takeover: "full" }), { once: true });
 
+  // #89: the native source can arrive before or during the first codec probes. A Hi-Res
+  // switch replaces that source, and the old probes finish before the page stops the player.
+  async function switchWhileProbing() {
+    let release, probes = 0, newA = 0;
+    const hold = new Promise((resolve) => { release = resolve; });
+    Object.defineProperty(navigator, "mediaCapabilities", { configurable: true, value: {
+      async decodingInfo() {
+        probes++;
+        await hold;
+        return { supported: true, powerEfficient: true };
+      }
+    } });
+    root.player = { getQuality: () => ({ newQ: 120, newA }) };
+    const dash = root.__playinfo__.data.dash;
+    dash.video = ["av01.0.13M.08", "avc1.640034"].map((codecs) => ({
+      ...representation(120, "video/mp4", codecs, 16940000), width: 3840, height: 2160, frameRate: "60"
+    }));
+    dash.flac = { audio: representation(30251, "audio/mp4", "fLaC", 800000) };
+    const viewerPauses = probe === "paused";
+    // A pause only fires if the element was playing and still has the same source.
+    video.pause = () => {
+      if (paused) return;
+      paused = true;
+      const src = video.src;
+      setTimeout(() => { if (video.src === src) video.dispatchEvent(new Event("pause")); }, 0);
+    };
+    if (probe !== "late") {
+      bilibiliSource();
+      clock = 115;
+      paused = false;
+    }
+    if (!await until(() => player() && probes === 2)) throw new Error("expected two pending codec probes");
+    const first = player();
+    if (probe === "late") {
+      bilibiliSource();
+      // Let the observer and any resulting stopPlayer timer run before the replacement.
+      await Promise.resolve();
+      await sleep(0);
+    }
+    const firstMountKept = player() === first && probes === 2 && first.getDebug().sessionStarts === 0;
+    paused = false;
+    clock = probe === "attached" ? 119.5 : 120;
+    video.dispatchEvent(new Event("timeupdate"));
+    clock = 120;
+    activated = true;
+    if (viewerPauses) {
+      const heardPause = new Promise(resolve => video.addEventListener("pause", resolve, { once: true }));
+      video.pause();
+      await heardPause;
+    }
+    newA = 2;
+    if (probe !== "late") video.pause();
+    bilibiliSource();
+    activated = false;
+    // A manual codec choice can finish synchronously, before the src observer runs.
+    const choice = probe === "late" && first.setCodec("avc");
+    release();
+    await choice;
+    const second = await nextPlayer(first);
+    const state = second?.getDebug();
+    const replaced = replacedEvents();
+    return {
+      created, probe, replaced, clock, paused, audio: state?.audioType,
+      checks: {
+        firstMountKept,
+        staleProbeIgnored: first.getDebug().sessionStarts === 0,
+        retakenOnce: created.length === 2 && replaced.length === 1,
+        keptPosition: created[1]?.initialTime === 120 && state?.sessionStartTime === 120 && clock === 120,
+        pickedHiRes: state?.preferredAudio === 2 && state.audioType.includes("fLaC"),
+        keptIntent: created[1]?.initialResume === !viewerPauses && state?.playbackActivated && paused === viewerPauses
+      }
+    };
+  }
+
   (async () => {
+    if (probe) return switchWhileProbing();
     // 1. The start is still loading (it reads as playing to the page) when Bilibili's player
     // pauses the element and puts its own source in place, with no click or key press around.
     headerDelayMs = 700;
@@ -297,7 +373,7 @@
     localStorage.removeItem(KV_CONFIG);
     const backgroundMode = { full, elsewhere, episode, beforeSettings, untouched, fullWithout, broken, otherKey, compat, disabled };
 
-    const output = {
+    return {
       created, duringStart, whilePlaying, viewerPaused, afterClick, backgroundMode,
       checks: {
         firstStillLoading,
@@ -321,10 +397,11 @@
         disabledLeavesItOn: disabled?.dash_config?.audio_only_config?.enabled === true
       }
     };
+  })().then((output) => {
     output.pass = Object.values(output.checks).every(Boolean);
     result.textContent = JSON.stringify(output);
     result.dataset.pass = String(output.pass);
-  })().catch((error) => {
+  }).catch((error) => {
     result.textContent = JSON.stringify({ pass: false, error: String(error?.stack || error), created });
     result.dataset.pass = "false";
   });

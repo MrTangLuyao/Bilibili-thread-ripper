@@ -50,13 +50,20 @@
   };
   // The full-takeover player marks its container like native-mse-player.js does; the
   // compatibility mode leaves Bilibili's player in charge and marks nothing.
-  let compat = false, created = 0, lastOptions = null;
+  let compat = false, created = 0, lastOptions = null, lockedOnLoading = false;
   root.__BILI_NATIVE_MSE_PLAYER_FACTORY__ = {
     createNativePlayer(options) {
       created += 1;
       lastOptions = options;
       const nativeTransport = compat;
-      if (!nativeTransport) options.container.dataset.btrMseActive = "true";
+      // #89: decoding probes can delay the first session until after the factory returns.
+      if (created === 1) {
+        queueMicrotask(() => {
+          options.container.dataset.btrMseActive = "true";
+          options.onState({ playerState: "loading" });
+          lockedOnLoading = processors.every(locked);
+        });
+      } else if (!nativeTransport) options.container.dataset.btrMseActive = "true";
       return {
         video, nativeTransport, applySettings() {}, getDebug: () => ({}),
         ownsMediaUrl: (url) => new URL(url).pathname.startsWith("/upgcxcode/00/01/"),
@@ -80,6 +87,7 @@
     const checks = {};
     try {
       await waitFor(() => root.__biliThreadRipperDebug?.getPlayer() && container.dataset.btrMseActive === "true");
+      checks.locksImmediatelyAfterProbes = lockedOnLoading;
       await waitFor(() => processors.every(locked), 3000);
       checks.locksEveryBuffer = report().buffersLocked === 2;
       // The core's own wake-ups (a seek, a play) are refused while BTR plays.
